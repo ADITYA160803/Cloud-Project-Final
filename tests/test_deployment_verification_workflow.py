@@ -12,8 +12,6 @@ from core.models import (
 from database.db import init_db
 from database.repository import DeploymentRepository
 from services.infrastructure_planner import InfrastructurePlanner
-from services.terraform_service import TerraformService
-from ui.verification_view import _extract_resources_from_state
 from ui.resources_view import extract_deployment_resources
 
 
@@ -71,50 +69,34 @@ def test_reconstruct_normalized_spec_from_parsed_intent():
     assert res.network.public_ip is True
 
 
-def test_extract_resources_from_tfstate(tmp_path):
-    """Verify that real resource IDs, public IP, and private IP are parsed from workspace tfstate without mock defaults."""
-    state_file = tmp_path / "terraform.tfstate"
-    state_content = {
-        "version": 4,
-        "terraform_version": "1.16.5",
-        "resources": [
-            {
-                "type": "aws_instance",
-                "name": "app_server",
-                "instances": [{
-                    "attributes": {
-                        "id": "i-01ef153cd68711430",
-                        "instance_type": "t3.micro",
-                        "public_ip": "52.66.51.85",
-                        "private_ip": "10.0.2.48",
-                        "subnet_id": "subnet-067ec34fd443e6195",
-                    }
-                }]
-            },
-            {
-                "type": "aws_security_group",
-                "name": "app_sg",
-                "instances": [{
-                    "attributes": {
-                        "id": "sg-06b5b95c6766bca27",
-                        "vpc_id": "vpc-067c82112084129a7",
-                    }
-                }]
-            },
-            {
-                "type": "aws_iam_role",
-                "name": "app_role",
-                "instances": [{
-                    "attributes": {
-                        "id": "app-server-role-20261122140107195200000001",
-                    }
-                }]
-            }
-        ]
-    }
-    state_file.write_text(json.dumps(state_content), encoding="utf-8")
+def test_extract_resources_from_record_and_verification():
+    """Verify that real resource IDs, public IP, and private IP are extracted from SQLite record and verification details."""
+    rec = DeploymentRecord(
+        deployment_id="dep-boto3-extract-1",
+        user_request="Deploy public EC2",
+        service="ec2",
+        status=DeploymentStatus.COMPLETED,
+        aws_resource_ids=["web-role", "web-profile", "sg-06b5b95c6766bca27", "i-01ef153cd68711430"],
+        verification_details={
+            "resources": [
+                {
+                    "resource_type": "aws_instance",
+                    "resource_id": "i-01ef153cd68711430",
+                    "raw_details": {
+                        "InstanceId": "i-01ef153cd68711430",
+                        "PublicIp": "52.66.51.85",
+                        "PrivateIp": "10.0.2.48",
+                        "InstanceType": "t3.micro",
+                        "VpcId": "vpc-067c82112084129a7",
+                        "SubnetId": "subnet-067ec34fd443e6195",
+                        "State": "running",
+                    },
+                }
+            ]
+        },
+    )
 
-    res_info = _extract_resources_from_state(tmp_path)
+    res_info = extract_deployment_resources(rec)
     assert res_info["instance_id"] == "i-01ef153cd68711430"
     assert res_info["public_ip"] == "52.66.51.85"
     assert res_info["private_ip"] == "10.0.2.48"

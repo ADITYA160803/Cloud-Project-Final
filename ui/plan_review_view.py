@@ -1,186 +1,198 @@
-from pathlib import Path
+import html
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 import streamlit as st
 from config import config
-from core.models import ApprovalStatus, PlannerReadinessStatus, PlannerResult, TerraformPlanResult
+from core.models import ApprovalStatus, DeploymentMode, PlannerReadinessStatus, PlannerResult, TerraformPlanResult
 from database.repository import DeploymentRepository
 from services.aws_auth_service import aws_auth_service
-from services.terraform_service import TerraformService
-from ui.theme import render_top_header
+from services.aws_permission_service import AWSPermissionService, PermissionStatus
+from services.boto3_deployer import Boto3Deployer, spec_hash
+from ui.theme import icon, render_stepper, render_top_header, status_dot
+
+
+def resolve_plan_network_notice(res_spec: Optional[Any], has_vpc_service: bool = False) -> tuple[str, str]:
+    """Returns a (level, message) network notice appropriate for EC2 vs non-EC2/VPC-only plans."""
+    if res_spec is None:
+        if has_vpc_service:
+            return (
+                "info",
+                "**VPC-Only Network Plan**: Dedicated VPC and subnet routing will be provisioned with zero EC2 instances.",
+            )
+        return (
+            "info",
+            "**Infrastructure Plan**: No EC2 instances are included in this deployment specification.",
+        )
+    dep_mode_val = getattr(res_spec.network, "deployment_mode", DeploymentMode.PRIVATE).value
+    if dep_mode_val == "PUBLIC" and res_spec.network.public_ip:
+        return (
+            "warning",
+            "**Internet Exposure Notice**: The EC2 instance will receive a public IPv4 address and will be reachable on authorized security group ingress ports.",
+        )
+    return (
+        "info",
+        "**Internal Security Guarantee**: The EC2 instance has zero direct public internet exposure and is restricted to internal VPC routing.",
+    )
+
+
+def resolve_permission_gate_untested_notice(is_real_mode: bool) -> tuple[str, str]:
+    """Returns an accurate status notice when no live permission check report is present."""
+    if is_real_mode:
+        return (
+            "warning",
+            "Real AWS Deployment Mode is active, but no AWS session is authenticated. Authenticate with AWS in **Settings** to run the read-only permission check.",
+        )
+    return (
+        "info",
+        "Mock Mode is active. Authenticate with AWS in Settings to run a read-only permission check.",
+    )
 
 
 def render_plan_review_view():
-    """Renders Page 6: Terraform Plan Review."""
-    render_top_header("Terraform Plan Review")
+    """Renders Page 6: Deployment Plan Review."""
+    render_top_header("Deployment Plan Review")
 
     plan_result: Optional[PlannerResult] = st.session_state.get("active_plan_result")
-    tf_files: Optional[Dict[str, str]] = st.session_state.get("active_tf_files")
     pipeline_result: Optional[TerraformPlanResult] = st.session_state.get("active_tf_plan_result")
     deployment_id = st.session_state.get("active_deployment_id")
 
-    if not plan_result or not tf_files:
-        st.info("No active Terraform plan found. Please generate configuration from **Terraform Configuration** first.")
-        if st.button("➔ Go to Terraform Configuration"):
-            st.session_state["current_page"] = "Terraform Configuration"
+    if not plan_result or not plan_result.normalized_spec:
+        st.info("No active deployment plan found. Build a plan from **Deployment Plan** first.")
+        if st.button("Go to Deployment Plan"):
+            st.session_state["current_page"] = "Deployment Plan"
             st.rerun()
         return
 
-    # Use pipeline execution result if available, otherwise calculate from service
-    tf_service = TerraformService()
-    if pipeline_result:
-        to_add = pipeline_result.to_add
-        to_change = pipeline_result.to_change
-        to_destroy = pipeline_result.to_destroy
-        actions = pipeline_result.actions
-        plan_hash = pipeline_result.plan_hash
-        security_scan = pipeline_result.security_scan
-        is_destructive = pipeline_result.is_destructive
-        summary = {
-            "to_add": to_add,
-            "to_change": to_change,
-            "to_destroy": to_destroy,
-            "actions": actions,
-        }
-    else:
-        summary = tf_service.generate_plan_summary(plan_result.normalized_spec)
-        to_add = summary["to_add"]
-        to_change = summary["to_change"]
-        to_destroy = summary["to_destroy"]
-        actions = summary["actions"]
-        plan_hash = tf_service.calculate_plan_hash(tf_files)
-        security_scan = None
-        is_destructive = False
+    render_stepper([
+        ("Intent", "done"),
+        ("Design", "done"),
+        ("Plan", "active"),
+        ("Deploy", "pending"),
+        ("Verify", "pending"),
+    ])
+
+    # Rehydrate in-memory AWS credentials from Streamlit session state if missing
+    if not aws_auth_service.get_active_credentials() and st.session_state.get("aws_credentials"):
+        aws_auth_service.set_active_credentials(
+            st.session_state["aws_credentials"],
+            st.session_state.get("aws_identity"),
+        )
+
+    deployer = Boto3Deployer()
+    if not pipeline_result:
+        pipeline_result = deployer.build_plan(deployment_id or "dep-preview", plan_result.normalized_spec)
+        st.session_state["active_tf_plan_result"] = pipeline_result
+
+    to_add = pipeline_result.to_add
+    to_change = pipeline_result.to_change
+    to_destroy = pipeline_result.to_destroy
+    actions = pipeline_result.actions
+    plan_hash = pipeline_result.plan_hash or spec_hash(plan_result.normalized_spec)
+    security_scan = pipeline_result.security_scan
+    is_destructive = pipeline_result.is_destructive
+    summary = {
+        "to_add": to_add,
+        "to_change": to_change,
+        "to_destroy": to_destroy,
+        "actions": actions,
+    }
 
     st.session_state["active_plan_hash"] = plan_hash
 
-    # Resolve resource specifications early for consistent subnet and architecture display
     res_spec = plan_result.normalized_spec.resources[0] if (plan_result and plan_result.normalized_spec and plan_result.normalized_spec.resources) else None
-    from core.models import DeploymentMode
     dep_mode_val = getattr(res_spec.network, "deployment_mode", DeploymentMode.PRIVATE).value if res_spec else "PRIVATE"
     pub_ip_val = "ENABLED (Auto-assigned Public IPv4)" if (res_spec and res_spec.network.public_ip) else "DISABLED (Private)"
     sub_val = (res_spec.network.subnet_id or "Unassigned") if res_spec else "N/A"
 
     st.markdown(
-        "Carefully review the proposed infrastructure modifications and security findings before granting deployment approval. "
-        "Any subsequent code alteration invalidates approval."
+        '<div style="color:var(--text-secondary); font-size:14px; margin-bottom:16px;">'
+        'Review proposed infrastructure modifications, security findings, and target binding before approving deployment. '
+        'Any subsequent code change invalidates approval.'
+        '</div>',
+        unsafe_allow_html=True,
     )
 
-    # Destructive Action Warning Banner
     if is_destructive or to_destroy > 0:
         st.error(
-            f"🚨 **CRITICAL DESTRUCTIVE ACTION WARNING**: This plan contains **{to_destroy}** resource deletion action(s)! "
+            f"**Critical destructive action warning**: This plan contains **{to_destroy}** resource deletion action(s). "
             "Existing cloud data or instances may be permanently destroyed upon apply."
         )
 
-    # 1. Validation & Pipeline Health Badges (Dynamic)
-    fmt_ok = pipeline_result.format_passed if pipeline_result else False
-    init_ok = pipeline_result.init_passed if pipeline_result else False
-    val_ok = pipeline_result.validation_passed if pipeline_result else False
+    # 1. Validation & Pipeline Health Row
+    spec_ok = bool(plan_result and plan_result.normalized_spec)
+    sec_ok = bool(security_scan and len(getattr(security_scan, "unresolved_findings", [])) == 0)
     plan_ok = pipeline_result.plan_passed if pipeline_result else False
+    mode_lbl = "Mock" if config.enable_mock_mode else "Live Boto3"
 
     vcol1, vcol2, vcol3, vcol4 = st.columns(4)
-    with vcol1:
-        fmt_text = "✓ Clean (fmt passed)" if fmt_ok else ("✗ Failed" if pipeline_result else "⚪ Not Run")
-        fmt_color = "#34d399" if fmt_ok else ("#f87171" if pipeline_result else "#94a3b8")
-        st.markdown(
+    for col, label, val_str, tone in [
+        (vcol1, "Spec validation", "Valid" if spec_ok else "Failed", "positive" if spec_ok else "negative"),
+        (vcol2, "Security policy", "Passed" if sec_ok else "Review", "positive" if sec_ok else "warning"),
+        (vcol3, "Boto3 plan", "Ready" if plan_ok else "Failed", "positive" if plan_ok else "negative"),
+        (vcol4, "Execution target", mode_lbl, "accent"),
+    ]:
+        col.markdown(
             f"""
-            <div class="cloud-card" style="padding: 14px 18px; margin-bottom: 12px;">
-                <div style="font-size: 12px; color: #94a3b8;">Syntax Formatting</div>
-                <div style="color: {fmt_color}; font-weight: 700; font-size: 15px;">{fmt_text}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with vcol2:
-        init_text = "✓ Initialized (init passed)" if init_ok else ("✗ Failed" if pipeline_result else "⚪ Not Run")
-        init_color = "#34d399" if init_ok else ("#f87171" if pipeline_result else "#94a3b8")
-        st.markdown(
-            f"""
-            <div class="cloud-card" style="padding: 14px 18px; margin-bottom: 12px;">
-                <div style="font-size: 12px; color: #94a3b8;">Provider Initialization</div>
-                <div style="color: {init_color}; font-weight: 700; font-size: 15px;">{init_text}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with vcol3:
-        val_text = "✓ Valid (validate passed)" if val_ok else ("✗ Failed" if pipeline_result else "⚪ Not Run")
-        val_color = "#34d399" if val_ok else ("#f87171" if pipeline_result else "#94a3b8")
-        st.markdown(
-            f"""
-            <div class="cloud-card" style="padding: 14px 18px; margin-bottom: 12px;">
-                <div style="font-size: 12px; color: #94a3b8;">Syntax Validation</div>
-                <div style="color: {val_color}; font-weight: 700; font-size: 15px;">{val_text}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with vcol4:
-        plan_text = "✓ Plan Generated" if plan_ok else ("✗ Plan Failed" if pipeline_result else "⚪ Not Run")
-        plan_color = "#34d399" if plan_ok else ("#f87171" if pipeline_result else "#94a3b8")
-        st.markdown(
-            f"""
-            <div class="cloud-card" style="padding: 14px 18px; margin-bottom: 12px;">
-                <div style="font-size: 12px; color: #94a3b8;">Terraform Plan</div>
-                <div style="color: {plan_color}; font-weight: 700; font-size: 15px;">{plan_text}</div>
+            <div class="cloud-card" style="padding:14px 16px; margin-bottom:14px;">
+                <div class="cc-kv-label">{label}</div>
+                <div style="display:flex; align-items:center; gap:8px; font-size:14px; font-weight:500; color:var(--text-primary); margin-top:4px;">
+                    {status_dot(tone)}<span>{val_str}</span>
+                </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    # Prominent Error Display if Planning Failed
     if pipeline_result and not pipeline_result.plan_passed:
         st.error(
-            f"🚨 **Terraform Planning Failed**: {pipeline_result.error_message or 'Terraform encountered an error while generating this plan.'}\n\n"
-            "Execution logs are captured below. **Deployment approval is disabled** until a valid Terraform plan artifact is successfully generated."
+            f"**Plan Validation Failed**: {pipeline_result.error_message or 'Unable to build deployment plan.'}\n\n"
+            "**Deployment approval is disabled** until a valid plan is generated."
         )
         if pipeline_result.execution_logs:
-            with st.expander("📋 View Terraform Planning Error Logs", expanded=True):
+            with st.expander("View planning logs", expanded=True):
                 st.code(pipeline_result.execution_logs, language="text")
 
-    # 2. Plan Modification Summary Badges
-    st.subheader("1. Planned Resource Modifications")
+    # 2. Plan Modification Summary (High-opacity operational card)
+    st.subheader("1. Planned resource modifications")
     b1, b2, b3 = st.columns(3)
     b1.markdown(
         f"""
-        <div class="cloud-card" style="border-left: 4px solid #34d399; text-align: center;">
-            <div style="font-size: 2rem; font-weight: 700; color: #34d399;">+{to_add}</div>
-            <div style="color: #94a3b8; font-size: 14px;">Resources to Add</div>
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to add</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--status-positive); line-height:1.15; margin-top:4px;">+{to_add}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     b2.markdown(
         f"""
-        <div class="cloud-card" style="border-left: 4px solid #38bdf8; text-align: center;">
-            <div style="font-size: 2rem; font-weight: 700; color: #38bdf8;">~{to_change}</div>
-            <div style="color: #94a3b8; font-size: 14px;">Resources to Modify</div>
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to modify</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--accent); line-height:1.15; margin-top:4px;">~{to_change}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     b3.markdown(
         f"""
-        <div class="cloud-card" style="border-left: 4px solid #f87171; text-align: center;">
-            <div style="font-size: 2rem; font-weight: 700; color: #f87171;">-{to_destroy}</div>
-            <div style="color: #94a3b8; font-size: 14px;">Resources to Destroy</div>
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to destroy</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--status-negative); line-height:1.15; margin-top:4px;">-{to_destroy}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Detailed Planned Actions
     for act in actions:
         res_name = act.get("resource") or act.get("name") or "Resource"
-        with st.expander(f"➕ {act.get('action', '').upper()}: {res_name}", expanded=True):
+        with st.expander(f"{act.get('action', '').upper()}: {res_name}", expanded=True):
             st.write(f"- **Resource Type**: `{act.get('type', 'Unknown')}`")
             st.write(f"- **Action**: `{act.get('action', '').upper()}`")
             if act.get("details"):
                 st.write(f"- **Details**: {act['details']}")
 
-    # 3. Security Findings Section (Checkov / Policy Engine)
-    st.subheader("2. Security & Compliance Findings")
+    # 3. Security Findings Section
+    st.subheader("2. Security & compliance findings")
     if security_scan:
         accepted = getattr(security_scan, "accepted_findings", []) or [f for f in security_scan.findings if f.disposition == "ACCEPTED_RISK"]
         unresolved = getattr(security_scan, "unresolved_findings", []) or [f for f in security_scan.findings if f.disposition == "UNRESOLVED"]
@@ -192,14 +204,13 @@ def render_plan_review_view():
         mcol3.metric("Accepted Risks", len(accepted))
         mcol4.metric("Unresolved Findings", len(unresolved))
 
-        # 2A. Accepted Architecture Decisions (e.g. CKV_AWS_88 Public IP in PUBLIC mode)
         if accepted:
-            st.markdown("##### 🟡 Accepted Architecture Exceptions")
+            st.markdown("##### Accepted architecture exceptions")
             for f in accepted:
-                with st.expander(f"⚠️ [{f.severity}] {f.title} ({f.rule_id}) — ACCEPTED RISK", expanded=True):
+                with st.expander(f"[{f.severity}] {f.title} ({f.rule_id}) — Accepted risk", expanded=True):
                     st.markdown(
-                        f"<span style='background: #fbbf24; color: #000; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 12px;'>"
-                        f"ACCEPTED RISK</span> <b>Resource</b>: <code>{f.resource}</code>",
+                        f'<span class="cc-badge cc-badge-warning">ACCEPTED RISK</span> '
+                        f'<span style="font-size:13px; color:var(--text-secondary);">Resource: <code>{html.escape(str(f.resource))}</code></span>',
                         unsafe_allow_html=True,
                     )
                     st.write(f"**Security Context**: {f.explanation}")
@@ -211,37 +222,35 @@ def render_plan_review_view():
                     else:
                         st.info(f"**Remediation Guidance**: {f.remediation}")
 
-        # 2B. Remediated Controls (e.g. CKV_AWS_382 scoped egress, CKV2_AWS_41 IAM role, CKV_AWS_79 IMDSv2)
         if remediated:
-            with st.expander(f"🟢 Verified Remediated Security Controls ({len(remediated)})", expanded=False):
+            with st.expander(f"Verified remediated security controls ({len(remediated)})", expanded=False):
                 for r in remediated:
                     st.markdown(
-                        f"- <span style='color: #34d399; font-weight: 600;'>✓ [{r.rule_id}]</span> "
-                        f"<b>{r.title}</b> (<code>{r.resource}</code>): {r.rationale or r.explanation}",
+                        f'- <span style="color:var(--status-positive); font-weight:500;">[{html.escape(str(r.rule_id))}]</span> '
+                        f'<strong>{html.escape(str(r.title))}</strong> (<code>{html.escape(str(r.resource))}</code>): '
+                        f'{html.escape(str(r.rationale or r.explanation))}',
                         unsafe_allow_html=True,
                     )
 
-        # 2C. Unresolved Vulnerabilities (if any)
         if unresolved:
-            st.markdown("##### 🔴 Unresolved Security Vulnerabilities")
+            st.markdown("##### Unresolved security vulnerabilities")
             for f in unresolved:
-                badge_color = "#f87171" if f.severity == "HIGH" else "#fbbf24"
-                with st.expander(f"🚨 [{f.severity}] {f.title} ({f.rule_id}) — UNRESOLVED", expanded=True):
+                badge_cls = "cc-badge-negative" if f.severity == "HIGH" else "cc-badge-warning"
+                with st.expander(f"[{f.severity}] {f.title} ({f.rule_id}) — Unresolved", expanded=True):
                     st.markdown(
-                        f"<span style='background: {badge_color}; color: #000; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 12px;'>"
-                        f"{f.severity}</span> <b>Resource</b>: <code>{f.resource}</code>",
+                        f'<span class="cc-badge {badge_cls}">{html.escape(str(f.severity))}</span> '
+                        f'<span style="font-size:13px; color:var(--text-secondary);">Resource: <code>{html.escape(str(f.resource))}</code></span>',
                         unsafe_allow_html=True,
                     )
                     st.write(f"**Explanation**: {f.explanation}")
                     st.error(f"**Required Remediation**: {f.remediation}")
         else:
-            st.success("✅ **Zero Unresolved Vulnerabilities**: All flagged checks have been remediated or contextually justified as accepted architectural decisions.")
-
+            st.success("Zero unresolved vulnerabilities: all flagged checks are remediated or contextually justified.")
     else:
         st.info("Security scan will execute during the validation pipeline.")
 
     # 4. Cryptographic Plan Integrity & Target Binding Card
-    st.subheader("3. Plan Integrity & AWS Target Binding")
+    st.subheader("3. Plan integrity & AWS target binding")
     active_identity = aws_auth_service.get_active_identity()
     target_account = active_identity.account_id if active_identity else ("123456789012 (Mock Account)" if config.enable_mock_mode else "Unauthenticated")
     from services.region_service import get_selected_region
@@ -250,47 +259,49 @@ def render_plan_review_view():
 
     if not config.enable_mock_mode and active_identity and active_identity.is_valid and active_identity.region != target_region:
         st.warning(
-            f"⚠️ **Target Region Notice**: Active AWS session is authenticated in **{active_identity.region}**, "
+            f"**Target Region Notice**: Active AWS session is authenticated in **{active_identity.region}**, "
             f"but this infrastructure plan is configured for **{target_region}**. "
             f"Approval will be strictly bound to **{target_region}**."
         )
 
-    res_spec = plan_result.normalized_spec.resources[0] if (plan_result and plan_result.normalized_spec and plan_result.normalized_spec.resources) else None
-    from core.models import DeploymentMode
-    dep_mode_val = getattr(res_spec.network, "deployment_mode", DeploymentMode.PRIVATE).value if res_spec else "PRIVATE"
-    pub_ip_val = "ENABLED (Auto-assigned Public IPv4)" if (res_spec and res_spec.network.public_ip) else "DISABLED (Private)"
-    sub_val = (res_spec.network.subnet_id or "Unassigned") if res_spec else "N/A"
-
-    if dep_mode_val == "PUBLIC" and res_spec and res_spec.network.public_ip:
-        exposure_banner = "⚠️ **Internet Exposure Notice**: The EC2 instance will receive a public IPv4 address and will be directly reachable on authorized security group ingress ports."
-        banner_type = "warning"
+    has_vpc_service = bool(
+        plan_result
+        and plan_result.normalized_spec
+        and any(s.service.value == "vpc" for s in (plan_result.normalized_spec.service_specs or []))
+    )
+    notice_level, notice_msg = resolve_plan_network_notice(res_spec, has_vpc_service=has_vpc_service)
+    if notice_level == "warning":
+        st.warning(notice_msg)
     else:
-        exposure_banner = "🔒 **Internal Security Guarantee**: The EC2 instance has zero direct public internet exposure and is restricted to internal VPC routing."
-        banner_type = "info"
-
-    if banner_type == "warning":
-        st.warning(exposure_banner)
-    else:
-        st.info(exposure_banner)
+        st.info(notice_msg)
 
     st.markdown(
         f"""
-        <div class="cloud-card" style="background: rgba(99, 102, 241, 0.08); border-color: rgba(99, 102, 241, 0.3);">
-            <div style="display: flex; justify-content: space-between; margin-bottom: 8px;">
+        <div class="cc-glass-solid">
+            <div class="cc-card-title">
+                <span class="cc-card-title-left">{icon("lock", size=16)} Cryptographic Plan Binding</span>
+                <span class="cc-badge cc-badge-accent">{html.escape(str(target_region))}</span>
+            </div>
+            <div class="cc-kv-grid">
                 <div>
-                    <span style="font-weight: 600; color: #818cf8;">🔒 Cryptographic Plan Integrity Hash</span><br/>
-                    <code style="font-size: 13px;">SHA-256: {plan_hash or 'None (Plan Pending/Failed)'}</code><br/>
-                    <span style="font-size: 12px; color: #cbd5e1;">Architecture: <b>{dep_mode_val}</b> | Subnet: <code>{sub_val}</code> | Public IP: <b>{pub_ip_val}</b></span>
+                    <div class="cc-kv-label">Plan artifact SHA-256</div>
+                    <div class="cc-kv-val"><code>{html.escape(str(plan_hash or 'None (Plan Pending/Failed)'))}</code></div>
                 </div>
-                <div style="text-align: right;">
-                    <span style="font-weight: 600; color: #34d399;">🎯 Target AWS Account</span><br/>
-                    <code style="font-size: 13px;">{target_account} ({target_region})</code><br/>
-                    <span style="font-size: 11px; color: #94a3b8;">ARN: {target_arn}</span>
+                <div>
+                    <div class="cc-kv-label">Target AWS account</div>
+                    <div class="cc-kv-val"><code>{html.escape(str(target_account))}</code></div>
+                </div>
+                <div>
+                    <div class="cc-kv-label">Architecture & subnet</div>
+                    <div class="cc-kv-val"><code>{html.escape(dep_mode_val)}</code> · <code>{html.escape(sub_val)}</code></div>
+                </div>
+                <div>
+                    <div class="cc-kv-label">Public IP assignment</div>
+                    <div class="cc-kv-val">{html.escape(pub_ip_val)}</div>
                 </div>
             </div>
-            <div style="font-size: 12px; color: #94a3b8; margin-top: 6px;">
-                Deployment approval is cryptographically bound to this exact plan artifact and target AWS account.
-                Any configuration change or account switch invalidates approval.
+            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--glass-border); font-size:12px; color:var(--text-muted);">
+                Principal ARN: <code>{html.escape(str(target_arn))}</code> — Approval is cryptographically bound to this exact plan artifact and target account.
             </div>
         </div>
         """,
@@ -301,52 +312,88 @@ def render_plan_review_view():
     approval_blocked_reasons: List[str] = []
 
     if not pipeline_result:
-        approval_blocked_reasons.append("Terraform validation pipeline has not been executed yet.")
+        approval_blocked_reasons.append("Deployment validation pipeline has not been executed yet.")
     else:
         if not pipeline_result.plan_passed:
-            approval_blocked_reasons.append(f"Terraform plan failed: {pipeline_result.error_message or 'Non-zero exit code'}.")
+            approval_blocked_reasons.append(f"Plan validation failed: {pipeline_result.error_message or 'Validation error'}.")
         if not plan_hash or not plan_hash.strip():
             approval_blocked_reasons.append("Cryptographic plan hash is missing or empty.")
-        if not pipeline_result.plan_file_path or not Path(pipeline_result.plan_file_path).exists():
-            approval_blocked_reasons.append("Terraform binary plan artifact (tfplan) does not exist on disk.")
-        else:
-            try:
-                art_bytes = Path(pipeline_result.plan_file_path).read_bytes()
-                calc_art_hash = tf_service.calculate_plan_artifact_hash(art_bytes)
-                if calc_art_hash != pipeline_result.plan_artifact_hash:
-                    approval_blocked_reasons.append("Plan artifact integrity check failed (file altered or corrupted).")
-            except Exception as e:
-                approval_blocked_reasons.append(f"Unable to verify plan artifact integrity: {e}")
 
-    # Check for zero-resource plan when creation was expected
     has_spec_resources = bool(plan_result and plan_result.normalized_spec and plan_result.normalized_spec.resources)
     if has_spec_resources and to_add == 0 and to_change == 0 and to_destroy == 0:
-        approval_blocked_reasons.append("Infrastructure creation was requested, but Terraform plan contains 0 resource changes.")
+        approval_blocked_reasons.append("Infrastructure creation was requested, but plan contains 0 resource changes.")
 
-    # Check for unresolved infrastructure inputs
     if plan_result and plan_result.readiness in (PlannerReadinessStatus.NEEDS_USER_INPUT, PlannerReadinessStatus.VALIDATION_FAILED):
         reasons_str = ", ".join(plan_result.missing_information or plan_result.validation_errors)
         approval_blocked_reasons.append(f"Required infrastructure inputs remain unresolved: {reasons_str}.")
 
-    # Check mock plan approved for real deployment
     if config.is_real_deployment_allowed() and pipeline_result and pipeline_result.is_mock_plan:
         approval_blocked_reasons.append("Mock or simulated plan cannot be approved for real AWS deployment.")
+
+    # 5. AWS Readiness & Permission Gate Section
+    st.subheader("4. AWS permission readiness")
+    perm_report = st.session_state.get("active_permission_report")
+    if config.is_real_deployment_allowed() and active_identity and active_identity.is_valid:
+        perm_report = AWSPermissionService(auth_service=aws_auth_service).check_stage1_readiness(
+            expected_account_id=active_identity.account_id,
+            expected_region=target_region,
+        )
+        st.session_state["active_permission_report"] = perm_report
+    elif active_identity and active_identity.is_valid:
+        if st.button("Check Live AWS Permissions (Read-Only)", key="btn_check_aws_perms"):
+            perm_report = AWSPermissionService(auth_service=aws_auth_service).check_stage1_readiness(
+                expected_account_id=active_identity.account_id,
+                expected_region=target_region,
+            )
+            st.session_state["active_permission_report"] = perm_report
+
+    if perm_report is not None:
+        allowed_cnt = sum(1 for c in perm_report.checks if c.status == PermissionStatus.VERIFIED_ALLOWED)
+        denied_cnt = len(perm_report.denied_actions)
+        unver_cnt = len(perm_report.unverified_actions)
+        pcol1, pcol2, pcol3, pcol4 = st.columns(4)
+        pcol1.metric("Readiness", "READY" if perm_report.ready else "BLOCKED")
+        pcol2.metric("Verified Allowed", allowed_cnt)
+        pcol3.metric("Verified Denied", denied_cnt)
+        pcol4.metric("Unverified", unver_cnt)
+        if not perm_report.ready:
+            st.warning(
+                "**Real AWS Deployment Blocked**: " + "; ".join(perm_report.blocking_reasons)
+            )
+            missing_list = perm_report.denied_actions + perm_report.unverified_actions
+            if missing_list:
+                with st.expander(f"Missing / Unverified AWS Permissions ({len(missing_list)})", expanded=False):
+                    st.code("\n".join(missing_list), language="text")
+        else:
+            st.success(f"AWS permission gate passed for Account `{perm_report.account_id}` in `{perm_report.region}`.")
+    else:
+        gate_lvl, gate_msg = resolve_permission_gate_untested_notice(config.is_real_deployment_allowed())
+        if gate_lvl == "warning":
+            st.warning(gate_msg)
+        else:
+            st.info(gate_msg)
+
+    if config.is_real_deployment_allowed():
+        if perm_report is None:
+            approval_blocked_reasons.append("AWS permission readiness check has not passed.")
+        elif not perm_report.ready:
+            approval_blocked_reasons.extend(perm_report.blocking_reasons)
 
     can_approve = len(approval_blocked_reasons) == 0
 
     if not can_approve:
-        st.warning("⚠️ **Approval Blocked**:\n" + "\n".join(f"- {r}" for r in approval_blocked_reasons))
+        st.warning("**Approval Blocked**:\n" + "\n".join(f"- {r}" for r in approval_blocked_reasons))
 
     # Action Gateway
-    st.divider()
+    st.markdown('<div style="height:1px; background:var(--glass-border); margin:20px 0 16px 0;"></div>', unsafe_allow_html=True)
     bcol1, bcol2, bcol3 = st.columns([1.2, 2.2, 2.6])
     with bcol1:
-        if st.button("⬅ Back to Code"):
-            st.session_state["current_page"] = "Terraform Configuration"
+        if st.button("Back to Plan"):
+            st.session_state["current_page"] = "Deployment Plan"
             st.rerun()
 
     with bcol2:
-        if st.button("✅ Approve & Deploy ➔", type="primary", width="stretch", disabled=not can_approve):
+        if st.button("Approve & Deploy", type="primary", width="stretch", disabled=not can_approve):
             if deployment_id:
                 repo = DeploymentRepository()
                 rec = repo.get(deployment_id)
@@ -355,7 +402,6 @@ def render_plan_review_view():
                     return
                 bound_account = active_identity.account_id if active_identity else "123456789012"
                 bound_region = target_region
-                # Safely extract plan summary dictionary
                 plan_summary_dict: Optional[Dict[str, Any]] = None
                 if summary:
                     plan_summary_dict = (
@@ -364,7 +410,12 @@ def render_plan_review_view():
                         else (summary if isinstance(summary, dict) else None)
                     )
                 if not plan_summary_dict and plan_result and plan_result.normalized_spec:
-                    plan_summary_dict = tf_service.generate_plan_summary(plan_result.normalized_spec)
+                    plan_summary_dict = {
+                        "to_add": to_add,
+                        "to_change": to_change,
+                        "to_destroy": to_destroy,
+                        "actions": actions,
+                    }
 
                 repo.update_approval(
                     deployment_id=deployment_id,

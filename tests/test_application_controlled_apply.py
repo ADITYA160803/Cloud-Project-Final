@@ -193,12 +193,15 @@ def test_deployment_service_auto_authenticates_profile(temp_repo, sample_spec, m
     from core.models import AWSIdentity, AWSAuthMethod
 
     dep_id = "dep-auto-profile-01"
+    from services.boto3_deployer import Boto3Deployer, spec_hash
+
+    genuine_hash = spec_hash(sample_spec)
     rec = DeploymentRecord(
         deployment_id=dep_id,
         user_request="Deploy ec2",
         status=DeploymentStatus.DRAFT,
         approval_status=ApprovalStatus.APPROVED,
-        plan_hash="hash-auto-prof",
+        plan_hash=genuine_hash,
         aws_account_id="082229155432",
         aws_region="ap-south-1",
     )
@@ -227,30 +230,19 @@ def test_deployment_service_auto_authenticates_profile(temp_repo, sample_spec, m
 
     auth_service.authenticate_profile = MagicMock(side_effect=fake_auth_profile)
 
-    service = DeploymentService(repository=temp_repo, auth_service=auth_service)
+    iam_mock = MagicMock()
+    ec2_mock = MagicMock()
+    ec2_mock.create_security_group.return_value = {"GroupId": "sg-auto01"}
+    ec2_mock.run_instances.return_value = {"Instances": [{"InstanceId": "i-auto01", "PrivateIpAddress": "10.0.1.10"}]}
+    deployer = Boto3Deployer(auth_service=auth_service, iam_client=iam_mock, ec2_client=ec2_mock, iam_retry_delay_seconds=0.0)
+
+    perm_ok = MagicMock()
+    perm_ok.check_stage1_readiness.return_value = MagicMock(ready=True)
+    service = DeploymentService(repository=temp_repo, auth_service=auth_service, boto3_deployer=deployer, permission_service=perm_ok)
     monkeypatch.setattr(AppConfig, "is_real_deployment_allowed", lambda self: True)
 
-    # Mock tf_service to avoid real terraform files on disk in this test
-    tf_service_mock = MagicMock()
-    ws_mock = MagicMock()
-    ws_plan = MagicMock()
-    ws_plan.exists.return_value = True
-    ws_plan.read_bytes.return_value = b"binary-plan"
-    ws_mock.__truediv__.return_value = ws_plan
-    ws_mock.glob.return_value = []
-    tf_service_mock.get_workspace_dir.return_value = ws_mock
-    tf_service_mock.calculate_plan_hash.return_value = "hash-auto-prof"
-    service.tf_service = tf_service_mock
-
-    # Mock subprocess.run to simulate successful apply
-    proc_mock = MagicMock()
-    proc_mock.returncode = 0
-    proc_mock.stdout = "Apply complete! Resources: 1 added, 0 changed, 0 destroyed."
-    proc_mock.stderr = ""
-
-    with patch("subprocess.run", return_value=proc_mock), \
-         patch.object(service, "verify_deployment", return_value={"overall_status": "VERIFIED"}):
-        result = service.execute_deployment(dep_id, sample_spec, "hash-auto-prof")
+    with patch.object(service, "verify_deployment", return_value={"overall_status": "VERIFIED"}):
+        result = service.execute_deployment(dep_id, sample_spec, genuine_hash)
 
     assert result["status"] == "SUCCEEDED"
     assert auth_service.authenticate_profile.called
@@ -301,18 +293,42 @@ def test_apply_blocked_if_plan_contains_destructions(temp_repo, sample_spec, mon
         service.execute_deployment(dep_id, sample_spec, "hash-destroy")
 
 
-def test_apply_blocked_if_state_contains_tainted_resources(temp_repo, sample_spec, monkeypatch, tmp_path):
-    """If workspace state contains tainted resources, apply is blocked to prevent accidental destroy/replace."""
-    import json
-    from services.aws_auth_service import AWSIdentity, AWSAuthMethod
+def test_apply_blocked_if_deployment_already_partial(temp_repo, sample_spec, monkeypatch):
+    """If deployment already reached PARTIALLY_DEPLOYED, re-execution is blocked to prevent duplicate resources."""
+    from services.boto3_deployer import spec_hash
 
-    dep_id = "dep-block-tainted-01"
+    genuine_hash = spec_hash(sample_spec)
+    dep_id = "dep-block-partial-01"
+    rec = DeploymentRecord(
+        deployment_id=dep_id,
+        user_request="Deploy ec2",
+        status=DeploymentStatus.PARTIALLY_DEPLOYED,
+        approval_status=ApprovalStatus.APPROVED,
+        plan_hash=genuine_hash,
+        aws_account_id="082229155432",
+        aws_region="ap-south-1",
+    )
+    temp_repo.create(rec)
+
+    service = DeploymentService(repository=temp_repo)
+    with pytest.raises(ApprovalError, match="already reached terminal status"):
+        service.execute_deployment(dep_id, sample_spec, genuine_hash)
+
+
+def test_incremental_resource_ids_persisted_in_sqlite(temp_repo, sample_spec, monkeypatch):
+    """DeploymentService persists created AWS resource IDs incrementally to SQLite during Boto3 execution."""
+    from botocore.exceptions import ClientError
+    from services.aws_auth_service import AWSIdentity, AWSAuthMethod
+    from services.boto3_deployer import Boto3Deployer, spec_hash
+
+    genuine_hash = spec_hash(sample_spec)
+    dep_id = "dep-inc-01"
     rec = DeploymentRecord(
         deployment_id=dep_id,
         user_request="Deploy ec2",
         status=DeploymentStatus.DRAFT,
         approval_status=ApprovalStatus.APPROVED,
-        plan_hash="hash-tainted",
+        plan_hash=genuine_hash,
         aws_account_id="082229155432",
         aws_region="ap-south-1",
     )
@@ -330,52 +346,23 @@ def test_apply_blocked_if_state_contains_tainted_resources(temp_repo, sample_spe
     )
     auth_service.set_active_credentials(creds, identity)
 
-    service = DeploymentService(repository=temp_repo, auth_service=auth_service)
+    iam_mock = MagicMock()
+    ec2_mock = MagicMock()
+    ec2_mock.create_security_group.return_value = {"GroupId": "sg-inc01"}
+    ec2_mock.run_instances.side_effect = ClientError(
+        {"Error": {"Code": "InsufficientInstanceCapacity", "Message": "No capacity"}},
+        "RunInstances",
+    )
+    deployer = Boto3Deployer(auth_service=auth_service, iam_client=iam_mock, ec2_client=ec2_mock, iam_retry_attempts=1, iam_retry_delay_seconds=0.0)
+    perm_ok = MagicMock()
+    perm_ok.check_stage1_readiness.return_value = MagicMock(ready=True)
+    service = DeploymentService(repository=temp_repo, auth_service=auth_service, boto3_deployer=deployer, permission_service=perm_ok)
     monkeypatch.setattr(AppConfig, "is_real_deployment_allowed", lambda self: True)
 
-    # Create workspace with a tainted resource in terraform.tfstate
-    ws_dir = tmp_path / "ws_tainted"
-    ws_dir.mkdir()
-    state_file = ws_dir / "terraform.tfstate"
-    state_data = {
-        "terraform_version": "1.16.5",
-        "resources": [
-            {
-                "type": "aws_instance",
-                "name": "app_server",
-                "instances": [{"status": "tainted", "attributes": {"id": "i-0999999999999"}}]
-            }
-        ]
-    }
-    state_file.write_text(json.dumps(state_data), encoding="utf-8")
-    (ws_dir / "tfplan").write_bytes(b"plan-bytes")
-
-    tf_service_mock = MagicMock()
-    tf_service_mock.get_workspace_dir.return_value = ws_dir
-    service.tf_service = tf_service_mock
-
-    with pytest.raises(ApprovalError, match="contains tainted resource"):
-        service.execute_deployment(dep_id, sample_spec, "hash-tainted")
-
-
-def test_state_backup_created_before_apply(temp_repo, tmp_path):
-    """backup_state creates a timestamped copy and backup_pre_apply of terraform.tfstate."""
-    import json
-    dep_id = "dep-backup-01"
-    ws_dir = tmp_path / "ws_backup"
-    ws_dir.mkdir()
-    state_file = ws_dir / "terraform.tfstate"
-    state_file.write_text(json.dumps({"version": 4, "serial": 1}), encoding="utf-8")
-
-    service = DeploymentService(repository=temp_repo)
-    tf_service_mock = MagicMock()
-    tf_service_mock.get_workspace_dir.return_value = ws_dir
-    service.tf_service = tf_service_mock
-
-    backup = service.backup_state(dep_id)
-    assert backup is not None
-    assert backup.exists()
-    assert (ws_dir / "terraform.tfstate.backup_pre_apply").exists()
+    res = service.execute_deployment(dep_id, sample_spec, genuine_hash)
+    assert res["status"] == "PARTIALLY_DEPLOYED"
+    saved = temp_repo.get(dep_id)
+    assert "sg-inc01" in saved.aws_resource_ids
 
 
 def test_extract_iam_permission_error_patterns():
@@ -412,16 +399,18 @@ def test_extract_iam_permission_error_patterns():
 
 
 def test_apply_marks_partially_deployed_when_verification_fails(temp_repo, sample_spec, monkeypatch):
-    """When Terraform apply succeeds (code 0) but AWS verification fails, record status is PARTIALLY_DEPLOYED."""
+    """When Boto3 deployment succeeds but AWS verification fails, record status is PARTIALLY_DEPLOYED."""
     from services.aws_auth_service import AWSIdentity, AWSAuthMethod
+    from services.boto3_deployer import Boto3Deployer, spec_hash
 
+    genuine_hash = spec_hash(sample_spec)
     dep_id = "dep-verif-mismatch-01"
     rec = DeploymentRecord(
         deployment_id=dep_id,
         user_request="Deploy ec2",
         status=DeploymentStatus.DRAFT,
         approval_status=ApprovalStatus.APPROVED,
-        plan_hash="hash-mismatch",
+        plan_hash=genuine_hash,
         aws_account_id="082229155432",
         aws_region="ap-south-1",
     )
@@ -439,33 +428,22 @@ def test_apply_marks_partially_deployed_when_verification_fails(temp_repo, sampl
     )
     auth_service.set_active_credentials(creds, identity)
 
-    service = DeploymentService(repository=temp_repo, auth_service=auth_service)
+    iam_mock = MagicMock()
+    ec2_mock = MagicMock()
+    ec2_mock.create_security_group.return_value = {"GroupId": "sg-verif01"}
+    ec2_mock.run_instances.return_value = {"Instances": [{"InstanceId": "i-12345678", "PrivateIpAddress": "10.0.1.5"}]}
+    deployer = Boto3Deployer(auth_service=auth_service, iam_client=iam_mock, ec2_client=ec2_mock, iam_retry_delay_seconds=0.0)
+
+    perm_ok = MagicMock()
+    perm_ok.check_stage1_readiness.return_value = MagicMock(ready=True)
+    service = DeploymentService(repository=temp_repo, auth_service=auth_service, boto3_deployer=deployer, permission_service=perm_ok)
     monkeypatch.setattr(AppConfig, "is_real_deployment_allowed", lambda self: True)
 
-    tf_service_mock = MagicMock()
-    ws_mock = MagicMock()
-    ws_plan = MagicMock()
-    ws_plan.exists.return_value = True
-    ws_plan.read_bytes.return_value = b"binary-plan"
-    ws_mock.__truediv__.return_value = ws_plan
-    ws_mock.glob.return_value = []
-    tf_service_mock.get_workspace_dir.return_value = ws_mock
-    tf_service_mock.calculate_plan_hash.return_value = "hash-mismatch"
-    service.tf_service = tf_service_mock
-
-    proc_mock = MagicMock()
-    proc_mock.returncode = 0
-    proc_mock.stdout = "Apply complete! Resources: 1 added, 0 changed, 0 destroyed."
-    proc_mock.stderr = ""
-
-    # Mock extract_state_resources to return instance
-    with patch("subprocess.run", return_value=proc_mock), \
-         patch.object(service, "_extract_state_resources", return_value=[{"type": "aws_instance", "id": "i-12345678"}]), \
-         patch.object(service, "verify_deployment", return_value={
+    with patch.object(service, "verify_deployment", return_value={
              "overall_status": "CONFIGURATION_MISMATCH",
              "summary": "AMI mismatch detected"
          }):
-        result = service.execute_deployment(dep_id, sample_spec, "hash-mismatch")
+        result = service.execute_deployment(dep_id, sample_spec, genuine_hash)
 
     assert result["status"] == "PARTIALLY_DEPLOYED"
     db_rec = temp_repo.get(dep_id)

@@ -10,7 +10,7 @@ from core.models import (
     NormalizedInfrastructureSpec,
 )
 from database.repository import DeploymentRepository
-from services.terraform_service import TerraformService
+from services.boto3_deployer import Boto3Deployer
 from ui.theme import render_top_header
 
 
@@ -65,8 +65,8 @@ def get_plan_actions_details(record: DeploymentRecord) -> List[Dict[str, Any]]:
     if record.normalized_spec and isinstance(record.normalized_spec, dict):
         try:
             spec = NormalizedInfrastructureSpec.model_validate(record.normalized_spec)
-            summary = TerraformService().generate_plan_summary(spec)
-            return summary.get("actions", [])
+            plan = Boto3Deployer().build_plan(record.deployment_id, spec)
+            return plan.actions or []
         except Exception:
             pass
 
@@ -116,7 +116,7 @@ def render_saved_plans_view():
     render_top_header("Deployment Plans")
 
     st.markdown(
-        "View and inspect saved infrastructure deployment plans, Terraform resource actions, "
+        "View and inspect saved infrastructure deployment plans, AWS resource actions, "
         "and security approval states across all environments."
     )
 
@@ -219,7 +219,7 @@ def render_saved_plans_view():
     st.dataframe(table_data, width="stretch")
 
     # Saved Plan Inspection Section
-    st.markdown("### 🔍 Plan Inspector & Terraform Actions")
+    st.markdown("### 🔍 Plan Inspector & Resource Actions")
 
     plan_options = [
         f"{d.deployment_id[:8]} — {d.service.upper()} ({d.aws_region or 'ap-south-1'}) — {resolve_plan_approval_display(d)[0]}"

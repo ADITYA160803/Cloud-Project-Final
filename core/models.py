@@ -1,6 +1,7 @@
+import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -105,6 +106,14 @@ class AWSService(str, Enum):
     S3 = "s3"
     VPC = "vpc"
     RDS = "rds"
+    IAM = "iam"
+    SECURITY_GROUP = "security_group"
+    LAMBDA = "lambda"
+    ECS = "ecs"
+    ECR = "ecr"
+    ALB = "alb"
+    CLOUDWATCH = "cloudwatch"
+    MULTI_SERVICE = "multi_service"
 
 
 class VolumeType(str, Enum):
@@ -154,7 +163,10 @@ class EC2ResourceSpec(BaseModel):
     name: str = Field(default="app-server", description="Logical name / Name tag for resource")
     instance_type: str = Field(default="t3.micro", description="AWS EC2 instance type")
     ami_id: Optional[str] = Field(default=None, description="Explicit AMI ID if requested")
+    os_preference: str = Field(default="Amazon Linux 2023", description="Target operating system")
     key_name: Optional[str] = Field(default=None, description="SSH key pair name")
+    require_imdsv2: bool = Field(default=True, description="Require IMDSv2 (HttpTokens=required)")
+    detailed_monitoring: bool = Field(default=True, description="Enable EC2 detailed CloudWatch monitoring")
     storage: StorageSpec = Field(default_factory=StorageSpec)
     network: NetworkSpec = Field(default_factory=NetworkSpec)
     tags: Dict[str, str] = Field(default_factory=dict, description="Resource tags")
@@ -186,11 +198,459 @@ class EC2ResourceSpec(BaseModel):
         return v
 
 
+class SubnetSpec(BaseModel):
+    """Specification for an AWS VPC Subnet."""
+    name: str = "app-subnet"
+    vpc_id: Optional[str] = None
+    vpc_ref: Optional[str] = None
+    cidr_block: str = "10.0.1.0/24"
+    availability_zone: Optional[str] = None
+    is_public: bool = False
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+
+class VPCSpec(BaseModel):
+    """Specification for an AWS VPC with optional subnets, IGW, and route tables."""
+    name: str = "app-vpc"
+    cidr_block: str = "10.0.0.0/16"
+    enable_dns_support: bool = True
+    enable_dns_hostnames: bool = True
+    create_igw: bool = False
+    subnets: List[SubnetSpec] = Field(default_factory=list)
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+
+class SecurityGroupRuleSpec(BaseModel):
+    """Ingress or egress rule specification for an AWS Security Group."""
+    protocol: str = "tcp"
+    from_port: int = Field(ge=-1, le=65535)
+    to_port: int = Field(ge=-1, le=65535)
+    cidr_blocks: List[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class SecurityGroupSpec(BaseModel):
+    """Specification for a standalone AWS Security Group."""
+    name: str = "app-sg"
+    description: str = "Managed by Cloud-Chat V2"
+    vpc_id: Optional[str] = None
+    vpc_ref: Optional[str] = None
+    ingress_rules: List[SecurityGroupRuleSpec] = Field(default_factory=list)
+    egress_rules: List[SecurityGroupRuleSpec] = Field(default_factory=list)
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+
+class IAMRoleSpec(BaseModel):
+    """Specification for an AWS IAM Role and optional Instance Profile."""
+    name: str = "app-role"
+    assume_role_service: str = "ec2.amazonaws.com"
+    description: str = "Least-privilege role managed by Cloud-Chat V2"
+    managed_policy_arns: List[str] = Field(default_factory=list)
+    inline_policies: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    create_instance_profile: bool = False
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+
+class S3LifecycleRuleSpec(BaseModel):
+    """Lifecycle rule specification for an AWS S3 Bucket."""
+    id: str = "rule-1"
+    prefix: str = ""
+    status: str = "Enabled"
+    expiration_days: Optional[int] = Field(default=None, ge=1)
+    transition_days: Optional[int] = Field(default=None, ge=1)
+    transition_storage_class: Optional[str] = None
+
+
+class S3BucketSpec(BaseModel):
+    """Specification for an AWS S3 Bucket."""
+    bucket_name: str
+    versioning: bool = False
+    encrypted: bool = True
+    block_public_access: bool = True
+    tags: Dict[str, str] = Field(default_factory=dict)
+    lifecycle_rules: List[S3LifecycleRuleSpec] = Field(default_factory=list)
+    auto_generate_unique_name: bool = False
+
+    @field_validator("bucket_name")
+    @classmethod
+    def validate_bucket_name_format(cls, v: str) -> str:
+        name = (v or "").strip()
+        if not name:
+            raise ValueError("S3 bucket_name cannot be empty.")
+        if len(name) > 63:
+            raise ValueError(f"S3 bucket name '{name}' exceeds 63 characters.")
+        if not re.match(r"^[a-z0-9][a-z0-9.-]*[a-z0-9]$|^[a-z0-9]{1,2}$", name):
+            raise ValueError(
+                f"Invalid S3 bucket name '{name}': must contain only lowercase letters, numbers, hyphens, or dots, "
+                "and start/end with an alphanumeric character."
+            )
+        if ".." in name:
+            raise ValueError(f"Invalid S3 bucket name '{name}': consecutive dots '..' are not allowed.")
+        if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", name):
+            raise ValueError(f"Invalid S3 bucket name '{name}': must not be formatted as an IP address.")
+        return name
+
+
+class RDSSpec(BaseModel):
+    """Specification for an AWS RDS DB Instance."""
+    db_identifier: str = "app-db"
+    engine: str = "postgres"
+    engine_version: Optional[str] = None
+    instance_class: str = "db.t3.micro"
+    allocated_storage_gb: int = Field(default=20, ge=20, le=65536)
+    storage_type: str = "gp3"
+    db_name: Optional[str] = None
+    master_username: str = "admin"
+    vpc_id: Optional[str] = None
+    vpc_ref: Optional[str] = None
+    subnet_ids: List[str] = Field(default_factory=list)
+    subnet_refs: List[str] = Field(default_factory=list)
+    security_group_ids: List[str] = Field(default_factory=list)
+    security_group_refs: List[str] = Field(default_factory=list)
+    publicly_accessible: bool = False
+    multi_az: bool = False
+    storage_encrypted: bool = True
+    backup_retention_period: int = Field(default=7, ge=0, le=35)
+    deletion_protection: bool = True
+    skip_final_snapshot: bool = False
+    final_snapshot_identifier: Optional[str] = None
+    parameter_group_name: Optional[str] = None
+    parameters: Dict[str, str] = Field(default_factory=dict)
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("engine")
+    @classmethod
+    def validate_engine(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean in ("postgresql", "postgres"):
+            return "postgres"
+        if clean == "mysql":
+            return "mysql"
+        raise ValueError(f"Unsupported RDS engine '{v}'. Supported engines: 'mysql', 'postgres'.")
+
+    @field_validator("db_identifier")
+    @classmethod
+    def validate_db_identifier(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if not clean or len(clean) > 63 or not re.match(r"^[a-z][a-z0-9-]*$", clean) or "--" in clean or clean.endswith("-"):
+            raise ValueError(
+                f"Invalid RDS db_identifier '{v}': must be 1-63 lowercase alphanumeric/hyphen chars, "
+                "start with a letter, and not end with '-' or contain '--'."
+            )
+        return clean
+
+
+SUPPORTED_LAMBDA_RUNTIMES = (
+    "python3.9",
+    "python3.10",
+    "python3.11",
+    "python3.12",
+    "python3.13",
+    "nodejs18.x",
+    "nodejs20.x",
+    "nodejs22.x",
+)
+
+
+class LambdaSpec(BaseModel):
+    """Specification for an AWS Lambda Function."""
+    function_name: str = "app-function"
+    description: str = ""
+    runtime: str = "python3.12"
+    handler: str = "index.handler"
+    architecture: str = "x86_64"
+    role_arn: Optional[str] = None
+    role_ref: Optional[str] = None
+    memory_size: int = Field(default=128, ge=128, le=10240)
+    timeout: int = Field(default=30, ge=1, le=900)
+    ephemeral_storage_mb: int = Field(default=512, ge=512, le=10240)
+    environment: Dict[str, str] = Field(default_factory=dict)
+    subnet_ids: List[str] = Field(default_factory=list)
+    subnet_refs: List[str] = Field(default_factory=list)
+    security_group_ids: List[str] = Field(default_factory=list)
+    security_group_refs: List[str] = Field(default_factory=list)
+    image_uri: Optional[str] = None
+    s3_bucket: Optional[str] = None
+    s3_key: Optional[str] = None
+    inline_code: Optional[str] = None
+    zip_bytes_b64: Optional[str] = None
+    log_group_ref: Optional[str] = None
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("function_name")
+    @classmethod
+    def validate_function_name(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if not clean or len(clean) > 64 or not re.match(r"^[a-zA-Z0-9-_]+$", clean):
+            raise ValueError(
+                f"Invalid Lambda function_name '{v}': must be 1-64 chars matching [a-zA-Z0-9-_]."
+            )
+        return clean
+
+    @field_validator("runtime")
+    @classmethod
+    def validate_runtime(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean not in SUPPORTED_LAMBDA_RUNTIMES:
+            raise ValueError(
+                f"Unsupported Lambda runtime '{v}'. Supported runtimes: {', '.join(SUPPORTED_LAMBDA_RUNTIMES)}."
+            )
+        return clean
+
+    @field_validator("architecture")
+    @classmethod
+    def validate_architecture(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean not in ("x86_64", "arm64"):
+            raise ValueError(f"Invalid Lambda architecture '{v}': must be 'x86_64' or 'arm64'.")
+        return clean
+
+
+FARGATE_CPU_MEMORY_MAP: Dict[str, Tuple[str, ...]] = {
+    "256": ("512", "1024", "2048"),
+    "512": ("1024", "2048", "3072", "4096"),
+    "1024": ("2048", "3072", "4096", "5120", "6144", "7168", "8192"),
+    "2048": tuple(str(m) for m in range(4096, 16385, 1024)),
+    "4096": tuple(str(m) for m in range(8192, 30721, 1024)),
+    "8192": tuple(str(m) for m in range(16384, 61441, 4096)),
+    "16384": tuple(str(m) for m in range(32768, 122881, 8192)),
+}
+
+
+class ECRRepositorySpec(BaseModel):
+    """Specification for an AWS ECR Repository."""
+    repository_name: str
+    image_tag_mutability: str = "MUTABLE"
+    scan_on_push: bool = True
+    encrypted: bool = True
+    reuse_existing: bool = False
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("repository_name")
+    @classmethod
+    def validate_repository_name(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if not clean or len(clean) < 2 or len(clean) > 256 or not re.match(r"^[a-z0-9]+(?:[._/-][a-z0-9]+)*$", clean):
+            raise ValueError(
+                f"Invalid ECR repository_name '{v}': must be 2-256 lowercase alphanumeric chars with '.', '_', '-', or '/'."
+            )
+        return clean
+
+    @field_validator("image_tag_mutability")
+    @classmethod
+    def validate_mutability(cls, v: str) -> str:
+        clean = (v or "").strip().upper()
+        if clean not in ("MUTABLE", "IMMUTABLE"):
+            raise ValueError(f"Invalid image_tag_mutability '{v}': must be 'MUTABLE' or 'IMMUTABLE'.")
+        return clean
+
+
+class ECSSpec(BaseModel):
+    """Specification for an AWS ECS Cluster, Fargate Task Definition, and Service."""
+    cluster_name: str = "app-cluster"
+    service_name: str = "app-service"
+    task_family: str = "app-task"
+    container_name: str = "app"
+    image: Optional[str] = None
+    ecr_ref: Optional[str] = None
+    container_port: int = Field(default=80, ge=1, le=65535)
+    cpu: str = "256"
+    memory: str = "512"
+    desired_count: int = Field(default=1, ge=0, le=100)
+    execution_role_arn: Optional[str] = None
+    execution_role_ref: Optional[str] = None
+    task_role_arn: Optional[str] = None
+    task_role_ref: Optional[str] = None
+    environment: Dict[str, str] = Field(default_factory=dict)
+    health_check: Optional[Dict[str, Any]] = None
+    vpc_id: Optional[str] = None
+    vpc_ref: Optional[str] = None
+    subnet_ids: List[str] = Field(default_factory=list)
+    subnet_refs: List[str] = Field(default_factory=list)
+    security_group_ids: List[str] = Field(default_factory=list)
+    security_group_refs: List[str] = Field(default_factory=list)
+    assign_public_ip: bool = False
+    target_group_arn: Optional[str] = None
+    target_group_ref: Optional[str] = None
+    load_balancer_container_name: Optional[str] = None
+    load_balancer_container_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    log_group_name: Optional[str] = None
+    log_group_ref: Optional[str] = None
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_fargate_cpu_memory(self) -> "ECSSpec":
+        cpu_str = str(self.cpu).strip()
+        mem_str = str(self.memory).strip()
+        valid_mems = FARGATE_CPU_MEMORY_MAP.get(cpu_str)
+        if not valid_mems:
+            raise ValueError(
+                f"Unsupported Fargate CPU '{cpu_str}'. Supported values: {', '.join(FARGATE_CPU_MEMORY_MAP.keys())}."
+            )
+        if mem_str not in valid_mems:
+            raise ValueError(
+                f"Incompatible Fargate memory '{mem_str}' MB for CPU '{cpu_str}'. "
+                f"Valid memory values for CPU {cpu_str}: {', '.join(valid_mems)}."
+            )
+        self.cpu = cpu_str
+        self.memory = mem_str
+        return self
+
+
+class CloudWatchLogGroupSpec(BaseModel):
+    """Specification for an AWS CloudWatch Log Group and optional Metric Alarm."""
+    log_group_name: str
+    retention_in_days: Optional[int] = 14
+    alarm_name: Optional[str] = None
+    alarm_metric_name: Optional[str] = None
+    alarm_namespace: Optional[str] = None
+    alarm_threshold: Optional[float] = None
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+
+_ACM_CERT_ARN_RE = re.compile(r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[a-zA-Z0-9-]+$")
+
+
+class ALBTargetGroupSpec(BaseModel):
+    """Specification for an AWS ELBv2 Target Group."""
+    name: str = "app-tg"
+    protocol: str = "HTTP"
+    port: int = Field(default=80, ge=1, le=65535)
+    target_type: str = "ip"
+    health_check_path: str = "/"
+    health_check_protocol: str = "HTTP"
+    health_check_interval_seconds: int = Field(default=30, ge=5, le=300)
+    health_check_timeout_seconds: int = Field(default=5, ge=2, le=120)
+    healthy_threshold_count: int = Field(default=2, ge=2, le=10)
+    unhealthy_threshold_count: int = Field(default=2, ge=2, le=10)
+
+    @field_validator("target_type")
+    @classmethod
+    def validate_target_type(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean not in ("ip", "instance"):
+            raise ValueError(f"Unsupported ALB target_type '{v}': must be 'ip' (Fargate) or 'instance'.")
+        return clean
+
+    @field_validator("protocol", "health_check_protocol")
+    @classmethod
+    def validate_http_protocol(cls, v: str) -> str:
+        clean = (v or "").strip().upper()
+        if clean not in ("HTTP", "HTTPS"):
+            raise ValueError(f"Unsupported ALB target group protocol '{v}': must be 'HTTP' or 'HTTPS'.")
+        return clean
+
+
+class ALBListenerRuleSpec(BaseModel):
+    """Specification for an AWS ELBv2 Listener Rule."""
+    priority: int = Field(default=100, ge=1, le=50000)
+    path_patterns: List[str] = Field(default_factory=list)
+    host_headers: List[str] = Field(default_factory=list)
+    target_group_name: Optional[str] = None
+
+
+class ALBListenerSpec(BaseModel):
+    """Specification for an AWS ELBv2 Listener."""
+    protocol: str = "HTTP"
+    port: int = Field(default=80, ge=1, le=65535)
+    certificate_arn: Optional[str] = None
+    target_group_name: Optional[str] = None
+    rules: List[ALBListenerRuleSpec] = Field(default_factory=list)
+
+    @field_validator("protocol")
+    @classmethod
+    def validate_listener_protocol(cls, v: str) -> str:
+        clean = (v or "").strip().upper()
+        if clean not in ("HTTP", "HTTPS"):
+            raise ValueError(f"Unsupported ALB listener protocol '{v}': must be 'HTTP' or 'HTTPS'.")
+        return clean
+
+    @model_validator(mode="after")
+    def validate_https_certificate(self) -> "ALBListenerSpec":
+        if self.protocol == "HTTPS":
+            if not self.certificate_arn or not _ACM_CERT_ARN_RE.match(self.certificate_arn.strip()):
+                raise ValueError(
+                    "HTTPS ALB listener requires a valid user-supplied ACM certificate ARN "
+                    "(arn:aws:acm:<region>:<account>:certificate/<id>)."
+                )
+        return self
+
+
+class ALBSpec(BaseModel):
+    """Specification for an AWS Application Load Balancer (ALB)."""
+    name: str = "app-alb"
+    scheme: str = "internet-facing"
+    load_balancer_type: str = "application"
+    ip_address_type: str = "ipv4"
+    vpc_id: Optional[str] = None
+    vpc_ref: Optional[str] = None
+    subnet_ids: List[str] = Field(default_factory=list)
+    subnet_refs: List[str] = Field(default_factory=list)
+    security_group_ids: List[str] = Field(default_factory=list)
+    security_group_refs: List[str] = Field(default_factory=list)
+    target_groups: List[ALBTargetGroupSpec] = Field(default_factory=lambda: [ALBTargetGroupSpec()])
+    listeners: List[ALBListenerSpec] = Field(default_factory=lambda: [ALBListenerSpec()])
+    tags: Dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("name")
+    @classmethod
+    def validate_alb_name(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if (
+            not clean
+            or len(clean) > 32
+            or not re.match(r"^[a-zA-Z0-9-]+$", clean)
+            or clean.startswith("-")
+            or clean.endswith("-")
+            or clean.lower().startswith("internal-")
+        ):
+            raise ValueError(
+                f"Invalid ALB name '{v}': must be 1-32 alphanumeric/hyphen chars, "
+                "cannot start/end with '-', and cannot start with 'internal-'."
+            )
+        return clean
+
+    @field_validator("load_balancer_type")
+    @classmethod
+    def validate_lb_type(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean != "application":
+            raise ValueError(
+                f"Unsupported load_balancer_type '{v}': only 'application' (ALB) is supported in this phase."
+            )
+        return clean
+
+    @field_validator("scheme")
+    @classmethod
+    def validate_scheme(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean not in ("internet-facing", "internal"):
+            raise ValueError(f"Invalid ALB scheme '{v}': must be 'internet-facing' or 'internal'.")
+        return clean
+
+    @field_validator("ip_address_type")
+    @classmethod
+    def validate_ip_type(cls, v: str) -> str:
+        clean = (v or "").strip().lower()
+        if clean != "ipv4":
+            raise ValueError(f"Unsupported ip_address_type '{v}': only 'ipv4' is supported.")
+        return clean
+
+
+class ServiceResourceItem(BaseModel):
+    """Generic dependency-aware resource item for multi-service specifications."""
+    logical_id: str
+    service: AWSService
+    depends_on: List[str] = Field(default_factory=list)
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
 class InterpretedInfrastructure(BaseModel):
     """Validated output from AI interpretation representing structured user requirements."""
     service: AWSService = Field(default=AWSService.EC2, description="Target AWS service")
     region: str = Field(default="us-east-1", description="Target AWS region")
-    resources: List[EC2ResourceSpec] = Field(default_factory=list, description="List of resources to deploy")
+    resources: List[EC2ResourceSpec] = Field(default_factory=list, description="List of EC2 resources to deploy")
+    service_specs: List[ServiceResourceItem] = Field(default_factory=list, description="Multi-service resource specifications")
     assumptions: List[str] = Field(default_factory=list, description="Assumptions made where user was not explicit")
     missing_information: List[str] = Field(default_factory=list, description="Essential information missing")
     requires_clarification: bool = Field(default=False, description="Whether execution must pause for clarification")
@@ -281,6 +741,8 @@ class NormalizedEC2Spec(BaseModel):
     instance_type: str = "t3.micro"
     region: str = "us-east-1"
     ami: AMIResolutionResult = Field(default_factory=AMIResolutionResult)
+    require_imdsv2: bool = Field(default=True, description="Require IMDSv2 (HttpTokens=required)")
+    detailed_monitoring: bool = Field(default=True, description="Enable EC2 detailed CloudWatch monitoring")
     storage: StorageSpec = Field(default_factory=StorageSpec)
     network: NetworkSpec = Field(default_factory=NetworkSpec)
     tags: Dict[str, str] = Field(default_factory=dict)
@@ -318,6 +780,8 @@ class NormalizedInfrastructureSpec(BaseModel):
     service: AWSService = AWSService.EC2
     region: str = "us-east-1"
     resources: List[NormalizedEC2Spec] = Field(default_factory=list)
+    service_specs: List[ServiceResourceItem] = Field(default_factory=list)
+    dependency_order: List[str] = Field(default_factory=list)
     assumptions: List[str] = Field(default_factory=list)
     user_request: str = ""
 
@@ -392,6 +856,9 @@ class TerraformPlanResult(BaseModel):
     error_message: Optional[str] = None
     execution_logs: str = ""
     is_mock_plan: bool = False
+
+
+DeploymentPlanResult = TerraformPlanResult
 
 
 class AWSAuthMethod(str, Enum):

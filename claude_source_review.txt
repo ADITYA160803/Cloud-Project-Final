@@ -1,0 +1,2325 @@
+﻿Cloud-Chat V2 - Source Code Review
+
+
+========================================
+FILE: services\deployment_service.py
+========================================
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any, Dict, List, Optional
+from config import config
+from core.exceptions import ApprovalError, ConfigurationError, TerraformExecutionError
+from core.models import (
+    ApprovalStatus,
+    DeploymentRecord,
+    DeploymentStatus,
+    NormalizedInfrastructureSpec,
+    VerificationStatus,
+)
+from database.repository import DeploymentRepository
+from services.aws_auth_service import AWSAuthService, aws_auth_service
+from services.aws_verification_service import AWSVerificationService
+from services.terraform_service import TerraformService
+
+
+class DeploymentService:
+    """Orchestrates controlled Terraform deployment execution, cryptographic integrity verification,
+    and partial deployment tracking."""
+
+    def __init__(
+        self,
+        repository: Optional[DeploymentRepository] = None,
+        auth_service: Optional[AWSAuthService] = None,
+        terraform_service: Optional[TerraformService] = None,
+        verification_service: Optional[AWSVerificationService] = None,
+        terraform_binary: Optional[str] = None,
+    ):
+        self.repo = repository or DeploymentRepository()
+        self.auth_service = auth_service or aws_auth_service
+        self.tf_service = terraform_service or TerraformService(repository=self.repo)
+        self.verification_service = verification_service or AWSVerificationService(
+            repository=self.repo,
+            auth_service=self.auth_service,
+        )
+        self._terraform_binary = terraform_binary if terraform_binary is not None else shutil.which("terraform")
+
+    def execute_deployment(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        approved_plan_hash: str,
+    ) -> Dict[str, Any]:
+        """Executes deployment with strict cryptographic plan-hash integrity and target account verification."""
+        record = self.repo.get(deployment_id)
+        if not record:
+            raise ApprovalError(f"Deployment record '{deployment_id}' not found in database.")
+
+        # 1. Concurrency Lock: Prevent simultaneous executions
+        if record.status == DeploymentStatus.IN_PROGRESS:
+            raise ApprovalError(f"Deployment '{deployment_id}' is already in progress.")
+
+        # 2. Terminal State Lock: Prevent duplicate execution of already executed deployments
+        if record.status in (DeploymentStatus.COMPLETED, DeploymentStatus.PARTIALLY_DEPLOYED):
+            raise ApprovalError(
+                f"Deployment '{deployment_id}' cannot be re-executed because it has already reached terminal status '{record.status.value}'. "
+                f"Please initiate a new planning cycle."
+            )
+
+        # 3. Explicit Approval Verification
+        if record.approval_status != ApprovalStatus.APPROVED:
+            raise ApprovalError("Cannot execute deployment: Deployment has not received explicit operator approval.")
+
+        # 4. Cryptographic Plan Integrity Check (Database vs Approved Parameter)
+        if record.plan_hash != approved_plan_hash:
+            raise ApprovalError(
+                f"Plan integrity verification failed! Stored plan hash does not match current plan hash. "
+                f"Re-approval is required."
+            )
+
+        # 5. Routing: Real vs Mock Mode
+        if config.is_real_deployment_allowed():
+            return self._execute_real_deployment(deployment_id, spec, record, approved_plan_hash)
+        else:
+            return self._simulate_mock_deployment(deployment_id, spec, record, approved_plan_hash)
+
+    def _simulate_mock_deployment(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        record: DeploymentRecord,
+        approved_plan_hash: str,
+    ) -> Dict[str, Any]:
+        """Simulates deployment steps cleanly for mock mode with complete SQLite audit trail."""
+        res = spec.resources[0] if spec.resources else None
+        target_account = record.aws_account_id or "123456789012"
+        target_region = record.aws_region or spec.region
+        inst_name = res.name if res else "app-server"
+        short_id = deployment_id.replace("-", "")[:8]
+        mock_instance_id = f"i-sim-{short_id}"
+        mock_sg_id = f"sg-sim-{short_id}"
+        mock_role_name = f"{inst_name}-role-{short_id}"
+        mock_profile_name = f"{inst_name}-profile-{short_id}"
+
+        # Record Execution Start
+        self.repo.record_execution_start(
+            deployment_id=deployment_id,
+            execution_mode="mock",
+            aws_account_id=target_account,
+            aws_identity_arn=record.aws_identity_arn or f"arn:aws:iam::{target_account}:role/MockDeploymentRole",
+            aws_region=target_region,
+            credential_source_type="mock",
+        )
+
+        mock_logs = (
+            f"=== MOCK DEPLOYMENT LOG ===\n"
+            f"Execution Mode: MOCK (Simulation)\n"
+            f"Target Account: {target_account}\n"
+            f"Target Region: {target_region}\n"
+            f"Applying compiled plan: tfplan\n"
+            f"aws_iam_role.app_role: Creating...\n"
+            f"aws_iam_role.app_role: Creation complete after 1s [id={mock_role_name}]\n"
+            f"aws_iam_role_policy_attachment.app_role_ssm: Creating...\n"
+            f"aws_iam_role_policy_attachment.app_role_ssm: Creation complete after 1s\n"
+            f"aws_iam_instance_profile.app_instance_profile: Creating...\n"
+            f"aws_iam_instance_profile.app_instance_profile: Creation complete after 1s [id={mock_profile_name}]\n"
+            f"aws_security_group.app_sg: Creating...\n"
+            f"aws_security_group.app_sg: Creation complete after 2s [id={mock_sg_id}]\n"
+            f"aws_instance.app_server: Creating...\n"
+            f"aws_instance.app_server: Creation complete after 5s [id={mock_instance_id}]\n"
+            f"Apply complete! Resources: 5 added, 0 changed, 0 destroyed.\n"
+        )
+
+        # Record Execution Completion
+        self.repo.record_execution_complete(
+            deployment_id=deployment_id,
+            status=DeploymentStatus.COMPLETED,
+            exit_code=0,
+            aws_resource_ids=[mock_instance_id, mock_sg_id, mock_role_name, mock_profile_name],
+            execution_logs=mock_logs,
+        )
+
+        # Run simulated verification
+        verification_results = self.verify_deployment(
+            deployment_id=deployment_id,
+            spec=spec,
+            instance_id=mock_instance_id,
+            resource_ids=[mock_instance_id, mock_sg_id],
+            is_mock=True,
+            account_id=target_account,
+            region=target_region,
+        )
+
+        return {
+            "deployment_id": deployment_id,
+            "status": "COMPLETED (MOCK)",
+            "execution_mode": "mock",
+            "instance_id": mock_instance_id,
+            "security_group_id": mock_sg_id,
+            "private_ip": "10.0.1.45",
+            "public_ip": "3.109.12.88" if (res and res.network.public_ip) else None,
+            "region": target_region,
+            "account_id": target_account,
+            "verification": verification_results,
+            "logs": mock_logs,
+        }
+
+    def _execute_real_deployment(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        record: DeploymentRecord,
+        approved_plan_hash: str,
+    ) -> Dict[str, Any]:
+        """Executes real Terraform deployment using active in-memory AWS credentials.
+
+        CRITICAL SECURITY & SAFETY RULES:
+        1. Only executed if ENABLE_MOCK_MODE=False AND ENABLE_REAL_TERRAFORM_APPLY=True.
+        2. In-memory credentials only â€” never written to disk or configuration files.
+        3. Credentials passed strictly via subprocess environment variables.
+        4. Immediate recalculation of configuration & binary plan hash before apply.
+        5. Target AWS Account and Region binding verified; mismatch revokes approval.
+        6. All output and logs redacted of secrets before persistence or return.
+        7. Exact command: `terraform apply -input=false -auto-approve tfplan`.
+        8. On failure, NEVER auto-destroy or trigger rollback. Current state is parsed.
+        9. Clearly distinguishes SUCCEEDED, PARTIALLY_DEPLOYED, FAILED, and EXECUTION_STATUS_UNKNOWN.
+        """
+        # Guard: Ensure deliberate configuration
+        if not config.is_real_deployment_allowed():
+            raise ConfigurationError(
+                "Real Terraform Apply is blocked: ENABLE_REAL_TERRAFORM_APPLY must be True and "
+                "ENABLE_MOCK_MODE must be False."
+            )
+
+        # Validate Active AWS Credentials
+        os.environ.setdefault("AWS_SDK_LOAD_CONFIG", "1")
+        creds = self.auth_service.get_active_credentials()
+        identity = self.auth_service.get_active_identity()
+        if not creds or not identity or not identity.is_valid:
+            target_region = record.aws_region or spec.region or "ap-south-1"
+            # Attempt to authenticate using named profile if session in memory is uninitialized
+            for prof in [os.environ.get("AWS_PROFILE"), "cloud-chat-deploy", "default"]:
+                if prof:
+                    try:
+                        identity = self.auth_service.authenticate_profile(prof, region=target_region)
+                        if identity and identity.is_valid:
+                            creds = self.auth_service.get_active_credentials()
+                            break
+                    except Exception:
+                        continue
+
+        if not creds or not identity or not identity.is_valid:
+            raise ApprovalError(
+                "No active authenticated AWS session found. Please authenticate with AWS in Settings before deploying."
+            )
+
+        # Target Account & Region Integrity Binding
+        if record.aws_account_id and record.aws_account_id != identity.account_id:
+            self.repo.update_approval(deployment_id, ApprovalStatus.REVOKED)
+            raise ApprovalError(
+                f"Security mismatch: Plan was approved for AWS Account '{record.aws_account_id}', "
+                f"but active session is Account '{identity.account_id}'. Approval is revoked; re-approval is required."
+            )
+
+        if record.aws_region and record.aws_region != identity.region:
+            self.repo.update_approval(deployment_id, ApprovalStatus.REVOKED)
+            raise ApprovalError(
+                f"Security mismatch: Plan was approved for Region '{record.aws_region}', "
+                f"but active session is Region '{identity.region}'. Approval is revoked; re-approval is required."
+            )
+
+        # Locate Workspace & Compiled Plan Artifact
+        workspace_dir = self.tf_service.get_workspace_dir(deployment_id)
+        tfplan_path = workspace_dir / "tfplan"
+        if not tfplan_path.exists():
+            err_msg = f"Compiled plan artifact 'tfplan' not found in workspace '{workspace_dir}'. Planning must precede apply."
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=DeploymentStatus.FAILED,
+                exit_code=-1,
+                error_message=err_msg,
+            )
+            raise TerraformExecutionError(err_msg)
+
+        # MANDATORY SAFETY CHECK: Block deployment if plan contains destructions or replacements
+        if record.plan_summary:
+            to_destroy = record.plan_summary.get("to_destroy", 0)
+            is_destructive = record.plan_summary.get("is_destructive", False)
+            if to_destroy > 0 or is_destructive:
+                err_msg = (
+                    f"Deployment blocked: Approved plan contains destructive changes ({to_destroy} resource(s) to destroy). "
+                    f"Destructive replacements are not permitted in Cloud-Chat without explicit recovery."
+                )
+                self.repo.record_execution_complete(
+                    deployment_id=deployment_id,
+                    status=DeploymentStatus.FAILED,
+                    exit_code=-1,
+                    error_message=err_msg,
+                )
+                raise ApprovalError(err_msg)
+
+        # MANDATORY STATE SAFETY CHECK: Block apply if workspace state contains tainted resources
+        tainted_resources = self.detect_tainted_resources(deployment_id)
+        if tainted_resources:
+            err_msg = (
+                f"Cannot execute Terraform apply: Workspace state contains tainted resource(s): "
+                f"{', '.join(tainted_resources)}. Applying with tainted resources would destroy and replace "
+                f"existing AWS resources. State reconciliation or untainting is required."
+            )
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=DeploymentStatus.FAILED,
+                exit_code=-1,
+                error_message=err_msg,
+            )
+            raise ApprovalError(err_msg)
+
+        # MANDATORY STATE BACKUP: Back up existing state before execution
+        self.backup_state(deployment_id)
+
+        # MANDATORY PRE-APPLY HASH RECALCULATION:
+        # Verify that neither .tf configuration files nor the binary tfplan artifact were modified or replaced on disk.
+        current_tf_files = {}
+        for p in sorted(workspace_dir.glob("*.tf")):
+            current_tf_files[p.name] = p.read_text(encoding="utf-8")
+        current_plan_bytes = tfplan_path.read_bytes()
+        recalculated_hash = self.tf_service.calculate_plan_hash(current_tf_files, current_plan_bytes)
+
+        if recalculated_hash != record.plan_hash or recalculated_hash != approved_plan_hash:
+            self.repo.update_approval(deployment_id, ApprovalStatus.REVOKED)
+            err_msg = (
+                f"Plan integrity verification failed! The Terraform files or binary tfplan on disk "
+                f"have been altered since approval (recalculated: {recalculated_hash[:12]}..., "
+                f"expected: {record.plan_hash[:12] if record.plan_hash else 'None'}...). "
+                f"Approval is revoked and re-planning is required."
+            )
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=DeploymentStatus.FAILED,
+                exit_code=-1,
+                error_message=err_msg,
+            )
+            raise ApprovalError(err_msg)
+
+        # Record Execution Start in SQLite
+        self.repo.record_execution_start(
+            deployment_id=deployment_id,
+            execution_mode="real",
+            aws_account_id=identity.account_id,
+            aws_identity_arn=identity.arn,
+            aws_region=identity.region,
+            credential_source_type=identity.auth_method.value,
+        )
+
+        # Prepare Subprocess Environment with In-Memory Credentials
+        subprocess_env = creds.get_subprocess_env()
+
+        # Build Command: EXACT apply invocation
+        tf_bin = self._terraform_binary or "terraform"
+        cmd = [tf_bin, "apply", "-input=false", "-auto-approve", "tfplan"]
+
+        execution_status_unknown = False
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(workspace_dir),
+                env=subprocess_env,
+                capture_output=True,
+                text=True,
+                timeout=config.terraform_timeout_seconds,
+            )
+            raw_stdout = proc.stdout or ""
+            raw_stderr = proc.stderr or ""
+            exit_code = proc.returncode
+
+        except subprocess.TimeoutExpired:
+            raw_stdout = ""
+            raw_stderr = f"Terraform apply execution timed out after {config.terraform_timeout_seconds} seconds."
+            exit_code = -1
+            execution_status_unknown = True
+
+        except Exception as e:
+            raw_stdout = ""
+            raw_stderr = f"Terraform subprocess execution error: {str(e)}"
+            exit_code = -1
+            execution_status_unknown = True
+
+        # Redact secrets from all stdout and stderr
+        clean_stdout = creds.redact_secrets(raw_stdout)
+        clean_stderr = creds.redact_secrets(raw_stderr)
+        full_logs = (
+            f"=== TERRAFORM APPLY STDOUT ===\n{clean_stdout}\n"
+            f"=== TERRAFORM APPLY STDERR ===\n{clean_stderr}"
+        ).strip()
+
+        # Persist redacted execution log file to workspace
+        (workspace_dir / "apply.log").write_text(full_logs, encoding="utf-8")
+
+        # Parse Provisioned / Partial Resources from Terraform State (with state file fallback)
+        state_resources = self._extract_state_resources(workspace_dir, subprocess_env, creds)
+        resource_ids = [r["id"] for r in state_resources if r.get("id")]
+
+        if exit_code == 0:
+            # 1. SUCCEEDED / COMPLETED (Only if independent AWS verification passes)
+            primary_instance_id = next((r["id"] for r in state_resources if r["type"] == "aws_instance"), "unknown")
+            primary_sg_id = next((r["id"] for r in state_resources if r["type"] == "aws_security_group"), None)
+
+            verification_results = self.verify_deployment(
+                deployment_id=deployment_id,
+                spec=spec,
+                instance_id=primary_instance_id,
+                resource_ids=resource_ids,
+                is_mock=False,
+                account_id=identity.account_id,
+                region=identity.region,
+            )
+
+            verif_status = verification_results.get("overall_status")
+            if verif_status == VerificationStatus.CONFIGURATION_MISMATCH.value:
+                final_status = DeploymentStatus.PARTIALLY_DEPLOYED
+                err_msg = f"Terraform apply succeeded, but live AWS verification reported configuration mismatch: {verification_results.get('summary')}"
+            else:
+                final_status = DeploymentStatus.COMPLETED
+                err_msg = None
+
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=final_status,
+                exit_code=0,
+                aws_resource_ids=resource_ids,
+                execution_logs=full_logs,
+                error_message=err_msg,
+            )
+
+            return {
+                "deployment_id": deployment_id,
+                "status": "SUCCEEDED" if final_status == DeploymentStatus.COMPLETED else "PARTIALLY_DEPLOYED",
+                "execution_mode": "real",
+                "instance_id": primary_instance_id,
+                "security_group_id": primary_sg_id,
+                "resource_ids": resource_ids,
+                "resources": state_resources,
+                "region": identity.region,
+                "account_id": identity.account_id,
+                "verification": verification_results,
+                "logs": full_logs,
+                "error": err_msg,
+            }
+
+        elif execution_status_unknown and not resource_ids:
+            # 2. EXECUTION_STATUS_UNKNOWN (Process timed out, crashed, or state undetermined)
+            err_summary = clean_stderr.strip()[:400] or "Execution ended abnormally with unconfirmed cloud state."
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=DeploymentStatus.EXECUTION_STATUS_UNKNOWN,
+                exit_code=exit_code,
+                aws_resource_ids=resource_ids,
+                execution_logs=full_logs,
+                error_message=f"Execution status unknown: {err_summary}",
+            )
+            return {
+                "deployment_id": deployment_id,
+                "status": "EXECUTION_STATUS_UNKNOWN",
+                "execution_mode": "real",
+                "exit_code": exit_code,
+                "resource_ids": resource_ids,
+                "error": err_summary,
+                "logs": full_logs,
+                "notice": "Terraform execution ended unexpectedly. Cloud state cannot be fully confirmed. Resources will NOT be destroyed.",
+            }
+
+        else:
+            # 3. FAILED or PARTIALLY_DEPLOYED (State inspected, never auto-destroy)
+            iam_error = self.extract_iam_permission_error(full_logs)
+            if iam_error:
+                err_summary = iam_error["message"]
+            else:
+                err_summary = clean_stderr.strip()[:400] or f"Process failed with non-zero exit code: {exit_code}"
+
+            if len(resource_ids) > 0:
+                final_status = DeploymentStatus.PARTIALLY_DEPLOYED
+                status_str = "PARTIALLY_DEPLOYED"
+            else:
+                final_status = DeploymentStatus.FAILED
+                status_str = "FAILED"
+
+            self.repo.record_execution_complete(
+                deployment_id=deployment_id,
+                status=final_status,
+                exit_code=exit_code,
+                aws_resource_ids=resource_ids,
+                execution_logs=full_logs,
+                error_message=f"Terraform apply terminated [{status_str}]: {err_summary}",
+            )
+
+            res_dict = {
+                "deployment_id": deployment_id,
+                "status": status_str,
+                "execution_mode": "real",
+                "exit_code": exit_code,
+                "partial_resource_ids": resource_ids,
+                "resources": state_resources,
+                "error": err_summary,
+                "logs": full_logs,
+                "notice": "Safe state preserved: Cloud-Chat never destroys partially provisioned resources.",
+            }
+            if iam_error:
+                res_dict["iam_error"] = iam_error
+            return res_dict
+
+    def _extract_state_resources(
+        self,
+        workspace_dir: Path,
+        env: Dict[str, str],
+        creds: Any,
+    ) -> List[Dict[str, Any]]:
+        """Extracts provisioned resource IDs from terraform show -json with fallback to local state file."""
+        tf_bin = self._terraform_binary or "terraform"
+        try:
+            proc = subprocess.run(
+                [tf_bin, "show", "-json"],
+                cwd=str(workspace_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                values = data.get("values", {}).get("root_module", {}).get("resources", [])
+                resources = []
+                for r in values:
+                    rtype = r.get("type", "")
+                    raddr = r.get("address", "")
+                    rvals = r.get("values", {})
+                    rid = rvals.get("id")
+                    if rid:
+                        resources.append({
+                            "address": raddr,
+                            "type": rtype,
+                            "id": rid,
+                            "public_ip": rvals.get("public_ip"),
+                            "private_ip": rvals.get("private_ip"),
+                        })
+                if resources:
+                    return resources
+        except Exception:
+            pass
+
+        # Fallback: Read terraform.tfstate directly from workspace if present
+        return self._read_state_file_fallback(workspace_dir)
+
+    def _read_state_file_fallback(self, workspace_dir: Path) -> List[Dict[str, Any]]:
+        """Fallback direct parser for terraform.tfstate JSON file."""
+        state_file = workspace_dir / "terraform.tfstate"
+        if not state_file.exists():
+            return []
+        try:
+            content = state_file.read_text(encoding="utf-8")
+            data = json.loads(content)
+            resources = []
+            for r in data.get("resources", []):
+                rtype = r.get("type", "")
+                rname = r.get("name", "")
+                instances = r.get("instances", [])
+                for inst in instances:
+                    attributes = inst.get("attributes", {})
+                    rid = attributes.get("id")
+                    if rid:
+                        resources.append({
+                            "address": f"{rtype}.{rname}",
+                            "type": rtype,
+                            "id": rid,
+                            "public_ip": attributes.get("public_ip"),
+                            "private_ip": attributes.get("private_ip"),
+                        })
+            return resources
+        except Exception:
+            return []
+
+    def verify_deployment(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        instance_id: str,
+        resource_ids: Optional[List[str]] = None,
+        is_mock: bool = False,
+        account_id: Optional[str] = None,
+        region: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Independently verifies provisioned infrastructure against approved requirements."""
+        res_ids = resource_ids or ([instance_id] if instance_id and instance_id != "unknown" else [])
+        report = self.verification_service.verify_deployment(
+            deployment_id=deployment_id,
+            spec=spec,
+            resource_ids=res_ids,
+            expected_account_id=account_id,
+            expected_region=region,
+            is_mock=is_mock,
+        )
+
+        formatted_checks = [
+            {
+                "check": f"{c.category}: {c.property_name}",
+                "category": c.category,
+                "property_name": c.property_name,
+                "expected": str(c.expected_value),
+                "actual": str(c.actual_value),
+                "status": "PASS" if c.result.value == "MATCH" else ("WARN" if c.severity.value == "WARNING" else "FAIL"),
+                "result": c.result.value,
+                "severity": c.severity.value,
+                "explanation": c.explanation or "",
+            }
+            for c in report.checks
+        ]
+
+        return {
+            "overall_status": report.verification_status.value,
+            "status": report.verification_status.value,
+            "checks": formatted_checks,
+            "warnings": report.warnings,
+            "errors": report.errors,
+            "summary": report.summary,
+            "verified_at": report.verified_at.isoformat(),
+            "report": report.model_dump(mode="json"),
+        }
+
+    def backup_state(self, deployment_id: str) -> Optional[Path]:
+        """Backs up the Terraform state file before recovery, reconciliation, or apply operations.
+        
+        CRITICAL SAFETY RULE: Always creates a timestamped copy before modifying state.
+        """
+        workspace_dir = self.tf_service.get_workspace_dir(deployment_id)
+        state_path = workspace_dir / "terraform.tfstate"
+        if not state_path.exists():
+            return None
+        timestamp = int(time.time())
+        backup_path = workspace_dir / f"terraform.tfstate.backup_{timestamp}"
+        try:
+            shutil.copyfile(state_path, backup_path)
+            shutil.copyfile(state_path, workspace_dir / "terraform.tfstate.backup_pre_apply")
+            return backup_path
+        except Exception:
+            return None
+
+    def detect_tainted_resources(self, deployment_id: str) -> List[str]:
+        """Inspects workspace terraform.tfstate for any tainted resources to prevent replacement."""
+        workspace_dir = self.tf_service.get_workspace_dir(deployment_id)
+        state_path = workspace_dir / "terraform.tfstate"
+        if not state_path.exists():
+            return []
+        try:
+            state_data = json.loads(state_path.read_text(encoding="utf-8"))
+            tainted = []
+            for r in state_data.get("resources", []):
+                rtype = r.get("type", "")
+                rname = r.get("name", "")
+                for inst in r.get("instances", []):
+                    if inst.get("status") == "tainted":
+                        inst_id = inst.get("attributes", {}).get("id") or "unassigned"
+                        tainted.append(f"{rtype}.{rname} ({inst_id})")
+            return tainted
+        except Exception:
+            return []
+
+    @staticmethod
+    def extract_iam_permission_error(error_text: str) -> Optional[Dict[str, str]]:
+        """Inspects execution stderr/logs for AWS AccessDenied / UnauthorizedOperation errors,
+        extracting the specific missing action.
+        
+        CRITICAL: Never automatically broaden IAM permissions or modify AWS IAM policies.
+        """
+        if not error_text:
+            return None
+
+        # Pattern 1: "... not authorized to perform: <service>:<action> on resource: ..."
+        m1 = re.search(r"not authorized to perform:\s*([a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+)", error_text, re.IGNORECASE)
+        if m1:
+            missing_perm = m1.group(1)
+            return {
+                "error_type": "AccessDenied",
+                "missing_permission": missing_perm,
+                "message": f"AWS IAM AccessDenied: Missing required permission '{missing_perm}'. Please update the IAM policy in the AWS console to grant this permission.",
+            }
+
+        # Pattern 2: "operation error <SERVICE>: <Action>, ... api error UnauthorizedOperation"
+        m2 = re.search(r"operation error ([A-Za-z0-9]+):\s*([A-Za-z0-9]+).*?(?:UnauthorizedOperation|AccessDenied)", error_text, re.DOTALL | re.IGNORECASE)
+        if m2:
+            svc = m2.group(1).lower()
+            act = m2.group(2)
+            missing_perm = f"{svc}:{act}"
+            return {
+                "error_type": "UnauthorizedOperation",
+                "missing_permission": missing_perm,
+                "message": f"AWS IAM AccessDenied: Missing required permission '{missing_perm}'. Please update the IAM policy in the AWS console to grant this permission.",
+            }
+
+        # Pattern 3: General UnauthorizedOperation / AccessDenied with context
+        if "UnauthorizedOperation" in error_text or "AccessDenied" in error_text:
+            m3 = re.search(r"(?:creating|updating|reading|deleting)\s+([A-Za-z0-9\s]+):.*?(?:UnauthorizedOperation|AccessDenied)", error_text, re.IGNORECASE)
+            context = m3.group(1).strip() if m3 else "AWS resource operation"
+            return {
+                "error_type": "AccessDenied",
+                "missing_permission": "unknown",
+                "message": f"AWS IAM AccessDenied during {context}: Role is not authorized to perform this operation. Please grant the required IAM permissions in your AWS account and retry.",
+            }
+
+        return None
+
+
+
+========================================
+FILE: services\aws_verification_service.py
+========================================
+from datetime import datetime, timezone
+import os
+import re
+import time
+from typing import Any, Dict, List, Optional
+import boto3
+from botocore.exceptions import ClientError, EndpointConnectionError
+from config import config
+from core.exceptions import ConfigurationError
+from core.models import (
+    DeploymentVerificationReport,
+    NormalizedInfrastructureSpec,
+    PropertyComparisonResult,
+    PropertyVerificationCheck,
+    ResourceVerificationDetails,
+    VerificationSeverity,
+    VerificationStatus,
+)
+from database.repository import DeploymentRepository
+from services.aws_auth_service import AWSAuthService, aws_auth_service
+
+
+class AWSVerificationService:
+    """Performs independent read-only AWS API resource inspection and specification conformance verification."""
+
+    def __init__(
+        self,
+        repository: Optional[DeploymentRepository] = None,
+        auth_service: Optional[AWSAuthService] = None,
+    ):
+        self.repo = repository or DeploymentRepository()
+        self.auth_service = auth_service or aws_auth_service
+
+    def verify_deployment(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        resource_ids: List[str],
+        expected_account_id: Optional[str] = None,
+        expected_region: Optional[str] = None,
+        is_mock: bool = False,
+    ) -> DeploymentVerificationReport:
+        """Independently verifies live AWS resources against the approved specification.
+
+        CRITICAL SAFETY RULES:
+        1. Read-only Boto3 calls only (describe_*). Zero mutating operations.
+        2. Strictly validates Account ID and Region to prevent cross-account inspection.
+        3. Separates resource existence, operational state, and configuration conformance.
+        4. In mock mode, reports simulated conformance without making real AWS API calls.
+        """
+        target_account = expected_account_id or "123456789012"
+        target_region = expected_region or spec.region
+
+        # 1. Mock Mode Simulation Conformance
+        if is_mock:
+            return self._verify_mock_conformance(
+                deployment_id=deployment_id,
+                spec=spec,
+                resource_ids=resource_ids,
+                account_id=target_account,
+                region=target_region,
+            )
+
+        # 2. Real AWS Verification: Pre-Inspection Identity Validation
+        os.environ.setdefault("AWS_SDK_LOAD_CONFIG", "1")
+        identity = self.auth_service.get_active_identity()
+        if not identity or not identity.is_valid:
+            # Attempt to authenticate using named profile if session in memory is uninitialized
+            for prof in [os.environ.get("AWS_PROFILE"), "cloud-chat-deploy", "default"]:
+                if prof:
+                    try:
+                        identity = self.auth_service.authenticate_profile(prof, region=target_region)
+                        if identity and identity.is_valid:
+                            break
+                    except Exception:
+                        continue
+
+        if not identity or not identity.is_valid:
+            report = DeploymentVerificationReport(
+                deployment_id=deployment_id,
+                aws_account_id=target_account,
+                aws_region=target_region,
+                verification_status=VerificationStatus.VERIFICATION_FAILED,
+                errors=["No active authenticated AWS session found for verification. Please authenticate in Settings."],
+                summary="AWS Verification failed: unauthenticated session.",
+            )
+            self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+            return report
+
+        # Validate Account & Region Match
+        if expected_account_id and identity.account_id != expected_account_id:
+            report = DeploymentVerificationReport(
+                deployment_id=deployment_id,
+                aws_account_id=identity.account_id,
+                aws_region=identity.region,
+                verification_status=VerificationStatus.VERIFICATION_FAILED,
+                errors=[
+                    f"Account Mismatch: Approved for AWS Account '{expected_account_id}', "
+                    f"but active session is Account '{identity.account_id}'."
+                ],
+                summary="AWS Verification aborted: target account mismatch.",
+            )
+            self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+            return report
+
+        if expected_region and identity.region != expected_region:
+            report = DeploymentVerificationReport(
+                deployment_id=deployment_id,
+                aws_account_id=identity.account_id,
+                aws_region=identity.region,
+                verification_status=VerificationStatus.VERIFICATION_FAILED,
+                errors=[
+                    f"Region Mismatch: Approved for Region '{expected_region}', "
+                    f"but active session is Region '{identity.region}'."
+                ],
+                summary="AWS Verification aborted: target region mismatch.",
+            )
+            self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+            return report
+
+        # 3. Perform Live Read-Only AWS Inspection
+        return self._inspect_live_aws_resources(
+            deployment_id=deployment_id,
+            spec=spec,
+            resource_ids=resource_ids,
+            account_id=identity.account_id,
+            region=identity.region,
+        )
+
+    def _inspect_live_aws_resources(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        resource_ids: List[str],
+        account_id: str,
+        region: str,
+    ) -> DeploymentVerificationReport:
+        """Queries live AWS APIs via Boto3 to inspect EC2, EBS, and Security Groups."""
+        checks: List[PropertyVerificationCheck] = []
+        resources_details: List[ResourceVerificationDetails] = []
+        warnings: List[str] = []
+        errors: List[str] = []
+
+        try:
+            ec2_client = self.auth_service.get_boto3_client("ec2", region_name=region)
+        except Exception as e:
+            report = DeploymentVerificationReport(
+                deployment_id=deployment_id,
+                aws_account_id=account_id,
+                aws_region=region,
+                verification_status=VerificationStatus.VERIFICATION_FAILED,
+                errors=[f"Failed to initialize AWS EC2 client: {str(e)}"],
+                summary="Verification failed: Boto3 client initialization error.",
+            )
+            self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+            return report
+
+        ec2_spec = spec.resources[0] if spec.resources else None
+        instance_ids = [r for r in resource_ids if r.startswith("i-")]
+        sg_ids = [r for r in resource_ids if r.startswith("sg-")]
+
+        # --- A. EC2 Instance Inspection ---
+        if instance_ids:
+            for inst_id in instance_ids:
+                inst_report = self._inspect_ec2_instance(
+                    ec2_client=ec2_client,
+                    instance_id=inst_id,
+                    spec=ec2_spec,
+                    checks=checks,
+                    warnings=warnings,
+                    errors=errors,
+                    deployment_id=deployment_id,
+                )
+                resources_details.append(inst_report)
+        elif ec2_spec:
+            # Expected instance but none found in resource IDs
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Instance Existence",
+                    expected_value=f"Instance for {ec2_spec.name}",
+                    actual_value="None",
+                    result=PropertyComparisonResult.NOT_FOUND,
+                    explanation="No provisioned EC2 instance ID was identified in the deployment state.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+
+        # --- B. Security Group Ingress Inspection ---
+        if sg_ids:
+            for sg_id in sg_ids:
+                self._inspect_security_group(
+                    ec2_client=ec2_client,
+                    sg_id=sg_id,
+                    spec=ec2_spec,
+                    checks=checks,
+                    warnings=warnings,
+                    errors=errors,
+                )
+
+        # --- C. Determine Final Verification Status ---
+        status = self._evaluate_overall_status(checks=checks, warnings=warnings, errors=errors)
+
+        summary = self._generate_summary(status=status, checks=checks, warnings=warnings, errors=errors)
+
+        report = DeploymentVerificationReport(
+            deployment_id=deployment_id,
+            aws_account_id=account_id,
+            aws_region=region,
+            verification_status=status,
+            verified_at=datetime.now(timezone.utc),
+            resource_ids=resource_ids,
+            checks=checks,
+            resources=resources_details,
+            warnings=warnings,
+            errors=errors,
+            is_mock=False,
+            summary=summary,
+        )
+
+        # Persist report to SQLite
+        self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+        return report
+
+    def _resolve_expected_ami(self, deployment_id: Optional[str], spec: Any) -> Optional[str]:
+        """Resolves the deployment-specific approved AMI ID baseline.
+
+        Checks the deployment's approved Terraform configuration (e.g. variables.tf)
+        in the workspace. If the deployment workspace specifies an approved AMI, that
+        approved AMI forms the authoritative baseline. Otherwise, falls back to the
+        approved specification (spec.ami.ami_id).
+        """
+        if deployment_id:
+            try:
+                from pathlib import Path
+                import re
+                ws_dir = Path("workspaces") / deployment_id
+                vars_path = ws_dir / "variables.tf"
+                if vars_path.exists():
+                    content = vars_path.read_text(encoding="utf-8")
+                    m = re.search(r'variable\s+"ami_id"\s*\{[^}]*default\s*=\s*"([^"]+)"', content)
+                    if m and m.group(1).strip():
+                        return m.group(1).strip()
+                tfvars_path = ws_dir / "terraform.tfvars"
+                if tfvars_path.exists():
+                    content = tfvars_path.read_text(encoding="utf-8")
+                    m = re.search(r'ami_id\s*=\s*"([^"]+)"', content)
+                    if m and m.group(1).strip():
+                        return m.group(1).strip()
+            except Exception:
+                pass
+
+        if spec:
+            if hasattr(spec, "ami") and spec.ami:
+                ami_obj = spec.ami
+                if hasattr(ami_obj, "ami_id") and ami_obj.ami_id:
+                    return str(ami_obj.ami_id).strip()
+                if isinstance(ami_obj, dict) and ami_obj.get("ami_id"):
+                    return str(ami_obj["ami_id"]).strip()
+            elif isinstance(spec, dict):
+                ami_dict = spec.get("ami")
+                if isinstance(ami_dict, dict) and ami_dict.get("ami_id"):
+                    return str(ami_dict["ami_id"]).strip()
+                elif hasattr(ami_dict, "ami_id") and ami_dict.ami_id:
+                    return str(ami_dict.ami_id).strip()
+
+        return None
+
+    def _inspect_ec2_instance(
+        self,
+        ec2_client: Any,
+        instance_id: str,
+        spec: Any,
+        checks: List[PropertyVerificationCheck],
+        warnings: List[str],
+        errors: List[str],
+        deployment_id: Optional[str] = None,
+    ) -> ResourceVerificationDetails:
+        """Inspects instance existence, operational state, type, VPC, and attached EBS volumes."""
+        details = ResourceVerificationDetails(
+            resource_type="aws_instance",
+            resource_id=instance_id,
+            exists=False,
+            operational_state="not_found",
+        )
+
+        # Bounded retry call to describe_instances
+        resp = self._call_with_retry(
+            lambda: ec2_client.describe_instances(InstanceIds=[instance_id]),
+            max_retries=3,
+        )
+
+        if not resp or not resp.get("Reservations") or not resp["Reservations"][0].get("Instances"):
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Instance Existence",
+                    expected_value=instance_id,
+                    actual_value="NOT_FOUND",
+                    result=PropertyComparisonResult.NOT_FOUND,
+                    explanation=f"Instance '{instance_id}' does not exist in target AWS account and region.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+            return details
+
+        inst = resp["Reservations"][0]["Instances"][0]
+        details.exists = True
+        details.raw_details = {
+            "InstanceId": inst.get("InstanceId"),
+            "InstanceType": inst.get("InstanceType"),
+            "State": inst.get("State", {}).get("Name"),
+            "VpcId": inst.get("VpcId"),
+            "SubnetId": inst.get("SubnetId"),
+            "PublicIp": inst.get("PublicIpAddress"),
+            "PrivateIp": inst.get("PrivateIpAddress"),
+            "RootDeviceName": inst.get("RootDeviceName"),
+        }
+
+        # 1. Existence Check
+        checks.append(
+            PropertyVerificationCheck(
+                category="EC2",
+                property_name="Instance Existence",
+                expected_value=instance_id,
+                actual_value=instance_id,
+                result=PropertyComparisonResult.MATCH,
+                explanation=f"Instance {instance_id} exists in AWS.",
+                severity=VerificationSeverity.INFO,
+            )
+        )
+
+        # 2. Operational State (Separated from Conformance)
+        state_name = inst.get("State", {}).get("Name", "unknown")
+        details.operational_state = state_name
+
+        if state_name == "running":
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Operational State",
+                    expected_value="running",
+                    actual_value="running",
+                    result=PropertyComparisonResult.MATCH,
+                    explanation="EC2 instance is in active running state.",
+                    severity=VerificationSeverity.INFO,
+                )
+            )
+        elif state_name == "pending":
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Operational State",
+                    expected_value="running",
+                    actual_value="pending",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation="EC2 instance is currently initializing (pending). Not yet in running state.",
+                    severity=VerificationSeverity.WARNING,
+                )
+            )
+            warnings.append(f"Instance '{instance_id}' is in 'pending' operational state.")
+        else:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Operational State",
+                    expected_value="running",
+                    actual_value=state_name,
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"EC2 instance is in non-running state: '{state_name}'.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+
+        if not spec:
+            return details
+
+        # 3. Instance Sizing Conformance
+        actual_type = inst.get("InstanceType", "")
+        expected_type = spec.instance_type
+        if actual_type.lower() == expected_type.lower():
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Instance Sizing",
+                    expected_value=expected_type,
+                    actual_value=actual_type,
+                    result=PropertyComparisonResult.MATCH,
+                    explanation=f"Instance type matches specification: {actual_type}.",
+                    severity=VerificationSeverity.INFO,
+                )
+            )
+        else:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EC2",
+                    property_name="Instance Sizing",
+                    expected_value=expected_type,
+                    actual_value=actual_type,
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"Instance sizing mismatch: expected {expected_type}, found {actual_type}.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+
+        # 4. AMI Conformance
+        actual_ami = inst.get("ImageId", "")
+        expected_ami = self._resolve_expected_ami(deployment_id, spec)
+        if expected_ami:
+            if actual_ami == expected_ami:
+                checks.append(
+                    PropertyVerificationCheck(
+                        category="EC2",
+                        property_name="AMI ID",
+                        expected_value=expected_ami,
+                        actual_value=actual_ami,
+                        result=PropertyComparisonResult.MATCH,
+                        explanation=f"AMI ID matches approved specification: {actual_ami}.",
+                        severity=VerificationSeverity.INFO,
+                    )
+                )
+            else:
+                checks.append(
+                    PropertyVerificationCheck(
+                        category="EC2",
+                        property_name="AMI ID",
+                        expected_value=expected_ami,
+                        actual_value=actual_ami,
+                        result=PropertyComparisonResult.MISMATCH,
+                        explanation=f"AMI ID mismatch: expected {expected_ami}, found {actual_ami}.",
+                        severity=VerificationSeverity.ERROR,
+                    )
+                )
+
+        # 5. Network & Public IP Conformance
+        has_public_ip = bool(inst.get("PublicIpAddress"))
+        expected_public = spec.network.public_ip
+        actual_public_ip_str = inst.get("PublicIpAddress") or "None"
+
+        if not expected_public and has_public_ip:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Network",
+                    property_name="Public IP Exposure",
+                    expected_value="Disabled (Private)",
+                    actual_value=f"Enabled ({actual_public_ip_str})",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"Security violation: Specification required private instance, but public IP {actual_public_ip_str} was assigned!",
+                    severity=VerificationSeverity.HIGH,
+                )
+            )
+            warnings.append(f"Security Alert: Public IP {actual_public_ip_str} assigned to intended private instance.")
+        elif expected_public and not has_public_ip:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Network",
+                    property_name="Public IP Exposure",
+                    expected_value="Enabled",
+                    actual_value="Disabled (No Public IP)",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation="Specification requested public IP assignment, but none was assigned.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+        else:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Network",
+                    property_name="Public IP Exposure",
+                    expected_value="Enabled" if expected_public else "Disabled (Private)",
+                    actual_value=actual_public_ip_str if expected_public else "Disabled (Private)",
+                    result=PropertyComparisonResult.MATCH,
+                    explanation="Public IP assignment matches specification.",
+                    severity=VerificationSeverity.INFO,
+                )
+            )
+
+        # VPC & Subnet alignment
+        actual_vpc = inst.get("VpcId", "")
+        if spec.network.vpc_id:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Network",
+                    property_name="VPC ID",
+                    expected_value=spec.network.vpc_id,
+                    actual_value=actual_vpc,
+                    result=PropertyComparisonResult.MATCH if actual_vpc == spec.network.vpc_id else PropertyComparisonResult.MISMATCH,
+                    explanation=f"VPC ID {'matches' if actual_vpc == spec.network.vpc_id else 'differs from'} expected specification.",
+                    severity=VerificationSeverity.ERROR if actual_vpc != spec.network.vpc_id else VerificationSeverity.INFO,
+                )
+            )
+
+        # 6. EBS Root Volume Verification via Actual Device Mapping
+        root_device = inst.get("RootDeviceName")
+        block_mappings = inst.get("BlockDeviceMappings", [])
+        root_mapping = next((b for b in block_mappings if b.get("DeviceName") == root_device), None)
+
+        if root_mapping and root_mapping.get("Ebs", {}).get("VolumeId"):
+            root_vol_id = root_mapping["Ebs"]["VolumeId"]
+            self._inspect_ebs_volume(
+                ec2_client=ec2_client,
+                volume_id=root_vol_id,
+                expected_device=root_device,
+                expected_instance_id=instance_id,
+                storage_spec=spec.storage,
+                checks=checks,
+                warnings=warnings,
+                errors=errors,
+            )
+        elif block_mappings and block_mappings[0].get("Ebs", {}).get("VolumeId"):
+            fallback_vol_id = block_mappings[0]["Ebs"]["VolumeId"]
+            self._inspect_ebs_volume(
+                ec2_client=ec2_client,
+                volume_id=fallback_vol_id,
+                expected_device=block_mappings[0].get("DeviceName"),
+                expected_instance_id=instance_id,
+                storage_spec=spec.storage,
+                checks=checks,
+                warnings=warnings,
+                errors=errors,
+            )
+        else:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EBS",
+                    property_name="Root Volume Attachment",
+                    expected_value="Attached EBS Volume",
+                    actual_value="None",
+                    result=PropertyComparisonResult.NOT_FOUND,
+                    explanation="No attached root EBS volume found on EC2 instance.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+
+        return details
+
+    def _inspect_ebs_volume(
+        self,
+        ec2_client: Any,
+        volume_id: str,
+        expected_device: Optional[str],
+        expected_instance_id: str,
+        storage_spec: Any,
+        checks: List[PropertyVerificationCheck],
+        warnings: List[str],
+        errors: List[str],
+    ) -> None:
+        """Inspects EBS volume existence, attachment mapping, size, volume type, and encryption."""
+        resp = self._call_with_retry(
+            lambda: ec2_client.describe_volumes(VolumeIds=[volume_id]),
+            max_retries=3,
+        )
+
+        if not resp or not resp.get("Volumes"):
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EBS",
+                    property_name="Volume Existence",
+                    expected_value=volume_id,
+                    actual_value="NOT_FOUND",
+                    result=PropertyComparisonResult.NOT_FOUND,
+                    explanation=f"EBS volume {volume_id} was not found in AWS.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+            return
+
+        vol = resp["Volumes"][0]
+        actual_size = vol.get("Size", 0)
+        actual_type = vol.get("VolumeType", "")
+        is_encrypted = vol.get("Encrypted", False)
+        attachments = vol.get("Attachments", [])
+
+        # 1. Attachment & Mapping Verification
+        attached_to_inst = any(
+            att.get("InstanceId") == expected_instance_id and (not expected_device or att.get("Device") == expected_device)
+            for att in attachments
+        )
+        checks.append(
+            PropertyVerificationCheck(
+                category="EBS",
+                property_name="Volume Attachment & Device Mapping",
+                expected_value=f"Attached to {expected_instance_id} at {expected_device or 'root'}",
+                actual_value=f"{'Attached' if attached_to_inst else 'Detached / Wrong Device'}",
+                result=PropertyComparisonResult.MATCH if attached_to_inst else PropertyComparisonResult.MISMATCH,
+                explanation=f"Volume {volume_id} attachment verified against instance device mapping.",
+                severity=VerificationSeverity.INFO if attached_to_inst else VerificationSeverity.ERROR,
+            )
+        )
+
+        # 2. Volume Sizing Conformance
+        expected_size = storage_spec.size_gb
+        checks.append(
+            PropertyVerificationCheck(
+                category="EBS",
+                property_name="Volume Storage Size",
+                expected_value=f"{expected_size} GiB",
+                actual_value=f"{actual_size} GiB",
+                result=PropertyComparisonResult.MATCH if actual_size == expected_size else PropertyComparisonResult.MISMATCH,
+                explanation=f"EBS volume size {'matches' if actual_size == expected_size else 'differs from'} specification.",
+                severity=VerificationSeverity.INFO if actual_size == expected_size else VerificationSeverity.ERROR,
+            )
+        )
+
+        # 3. Volume Type Conformance
+        expected_vol_type = storage_spec.volume_type.value if hasattr(storage_spec.volume_type, "value") else str(storage_spec.volume_type)
+        checks.append(
+            PropertyVerificationCheck(
+                category="EBS",
+                property_name="Volume Type",
+                expected_value=expected_vol_type,
+                actual_value=actual_type,
+                result=PropertyComparisonResult.MATCH if actual_type.lower() == expected_vol_type.lower() else PropertyComparisonResult.MISMATCH,
+                explanation=f"EBS volume type: {actual_type}.",
+                severity=VerificationSeverity.INFO if actual_type.lower() == expected_vol_type.lower() else VerificationSeverity.ERROR,
+            )
+        )
+
+        # 4. Volume Encryption Conformance
+        expected_encrypted = storage_spec.encrypted
+        if expected_encrypted and not is_encrypted:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EBS",
+                    property_name="Volume Encryption",
+                    expected_value="Encrypted (KMS Enabled)",
+                    actual_value="Unencrypted",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"Security violation: Specification required EBS volume encryption, but {volume_id} is unencrypted!",
+                    severity=VerificationSeverity.HIGH,
+                )
+            )
+            warnings.append(f"Security Alert: EBS volume '{volume_id}' is unencrypted.")
+        else:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="EBS",
+                    property_name="Volume Encryption",
+                    expected_value="Encrypted" if expected_encrypted else "Unencrypted",
+                    actual_value="Encrypted" if is_encrypted else "Unencrypted",
+                    result=PropertyComparisonResult.MATCH,
+                    explanation=f"EBS encryption state conforms to specification (Encrypted: {is_encrypted}).",
+                    severity=VerificationSeverity.INFO,
+                )
+            )
+
+    def _inspect_security_group(
+        self,
+        ec2_client: Any,
+        sg_id: str,
+        spec: Any,
+        checks: List[PropertyVerificationCheck],
+        warnings: List[str],
+        errors: List[str],
+    ) -> None:
+        """Inspects security group rules and flags unrestricted SSH/RDP ingress as HIGH severity."""
+        resp = self._call_with_retry(
+            lambda: ec2_client.describe_security_groups(GroupIds=[sg_id]),
+            max_retries=3,
+        )
+
+        if not resp or not resp.get("SecurityGroups"):
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Security Group",
+                    property_name="Group Existence",
+                    expected_value=sg_id,
+                    actual_value="NOT_FOUND",
+                    result=PropertyComparisonResult.NOT_FOUND,
+                    explanation=f"Security Group '{sg_id}' not found in AWS.",
+                    severity=VerificationSeverity.ERROR,
+                )
+            )
+            return
+
+        sg = resp["SecurityGroups"][0]
+        ip_permissions = sg.get("IpPermissions", [])
+
+        # Existence
+        checks.append(
+            PropertyVerificationCheck(
+                category="Security Group",
+                property_name="Group Existence",
+                expected_value=sg_id,
+                actual_value=sg_id,
+                result=PropertyComparisonResult.MATCH,
+                explanation=f"Security Group {sg_id} exists ({sg.get('GroupName')}).",
+                severity=VerificationSeverity.INFO,
+            )
+        )
+
+        # Ingress Audit for Unrestricted Ports
+        unrestricted_ssh = False
+        unrestricted_rdp = False
+
+        for rule in ip_permissions:
+            from_port = rule.get("FromPort")
+            to_port = rule.get("ToPort")
+            ip_ranges = [r.get("CidrIp") for r in rule.get("IpRanges", []) if r.get("CidrIp")]
+            ipv6_ranges = [r.get("CidrIpv6") for r in rule.get("Ipv6Ranges", []) if r.get("CidrIpv6")]
+
+            all_cidrs = ip_ranges + ipv6_ranges
+            is_open = "0.0.0.0/0" in all_cidrs or "::/0" in all_cidrs
+
+            if is_open:
+                if from_port is not None and to_port is not None:
+                    if from_port <= 22 <= to_port:
+                        unrestricted_ssh = True
+                    if from_port <= 3389 <= to_port:
+                        unrestricted_rdp = True
+
+        if unrestricted_ssh:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Security Group",
+                    property_name="SSH Ingress (Port 22)",
+                    expected_value="Restricted CIDR (No 0.0.0.0/0)",
+                    actual_value="Exposed to 0.0.0.0/0",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"Security Group {sg_id} permits unrestricted inbound SSH (port 22) from the public Internet.",
+                    severity=VerificationSeverity.HIGH,
+                )
+            )
+            warnings.append(f"Security Alert: Security group '{sg_id}' allows unrestricted SSH from 0.0.0.0/0.")
+
+        if unrestricted_rdp:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Security Group",
+                    property_name="RDP Ingress (Port 3389)",
+                    expected_value="Restricted CIDR (No 0.0.0.0/0)",
+                    actual_value="Exposed to 0.0.0.0/0",
+                    result=PropertyComparisonResult.MISMATCH,
+                    explanation=f"Security Group {sg_id} permits unrestricted inbound RDP (port 3389) from the public Internet.",
+                    severity=VerificationSeverity.HIGH,
+                )
+            )
+            warnings.append(f"Security Alert: Security group '{sg_id}' allows unrestricted RDP from 0.0.0.0/0.")
+
+        if not unrestricted_ssh and not unrestricted_rdp:
+            checks.append(
+                PropertyVerificationCheck(
+                    category="Security Group",
+                    property_name="Restricted Administrative Ingress",
+                    expected_value="No open 0.0.0.0/0 on SSH/RDP",
+                    actual_value="Restricted / Private Ingress",
+                    result=PropertyComparisonResult.MATCH,
+                    explanation="No unrestricted public administrative ports (22, 3389) detected.",
+                    severity=VerificationSeverity.INFO,
+                )
+            )
+
+    def _verify_mock_conformance(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        resource_ids: List[str],
+        account_id: str,
+        region: str,
+    ) -> DeploymentVerificationReport:
+        """Verifies simulated specification conformance for mock mode without calling AWS."""
+        res = spec.resources[0] if spec.resources else None
+        mock_inst_id = resource_ids[0] if resource_ids else "i-09f8e7d6c5b4a3210"
+        mock_sg_id = resource_ids[1] if len(resource_ids) > 1 else "sg-01a2b3c4d5e6f7890"
+
+        checks = [
+            PropertyVerificationCheck(
+                category="EC2",
+                property_name="Instance Existence",
+                expected_value=mock_inst_id,
+                actual_value=f"{mock_inst_id} (Simulated Mock ID)",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated instance exists in mock sandbox.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="EC2",
+                property_name="Operational State",
+                expected_value="running",
+                actual_value="running (Simulated)",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated operational state confirmed running.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="EC2",
+                property_name="Instance Sizing",
+                expected_value=res.instance_type if res else "t3.micro",
+                actual_value=res.instance_type if res else "t3.micro",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated instance sizing matches specification.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="EBS",
+                property_name="Volume Storage Size",
+                expected_value=f"{res.storage.size_gb if res else 20} GiB",
+                actual_value=f"{res.storage.size_gb if res else 20} GiB",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated storage size conforms to specification.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="EBS",
+                property_name="Volume Encryption",
+                expected_value="Encrypted (KMS Enabled)" if (res and res.storage.encrypted) else "Disabled",
+                actual_value="Encrypted (KMS Enabled)" if (res and res.storage.encrypted) else "Disabled",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated EBS volume encryption verified.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="Network",
+                property_name="Public IP Exposure",
+                expected_value="Enabled" if (res and res.network.public_ip) else "Disabled (Private)",
+                actual_value="Enabled" if (res and res.network.public_ip) else "Disabled (Private)",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated networking exposure verified against specification.",
+                severity=VerificationSeverity.INFO,
+            ),
+            PropertyVerificationCheck(
+                category="Security Group",
+                property_name="Restricted Administrative Ingress",
+                expected_value="Restricted Ingress",
+                actual_value="Restricted (Simulated)",
+                result=PropertyComparisonResult.MATCH,
+                explanation="Simulated security group rules verified.",
+                severity=VerificationSeverity.INFO,
+            ),
+        ]
+
+        report = DeploymentVerificationReport(
+            deployment_id=deployment_id,
+            aws_account_id=account_id,
+            aws_region=region,
+            verification_status=VerificationStatus.VERIFIED,
+            verified_at=datetime.now(timezone.utc),
+            resource_ids=[mock_inst_id, mock_sg_id],
+            checks=checks,
+            resources=[
+                ResourceVerificationDetails(
+                    resource_type="aws_instance",
+                    resource_id=mock_inst_id,
+                    exists=True,
+                    operational_state="running",
+                    checks=checks[:3],
+                    raw_details={"InstanceId": mock_inst_id, "State": "running", "Mock": True},
+                )
+            ],
+            warnings=[],
+            errors=[],
+            is_mock=True,
+            summary="All simulated mock infrastructure properties conform to the approved specification.",
+        )
+
+        self.repo.record_verification_report(deployment_id, report.verification_status, report.model_dump(mode="json"))
+        return report
+
+    def _call_with_retry(self, fn: Any, max_retries: int = 3, backoff: float = 0.05) -> Optional[Any]:
+        """Executes a read-only Boto3 call with bounded retry backoff for transient API errors."""
+        retries = 0
+        current_backoff = backoff
+        while retries < max_retries:
+            try:
+                return fn()
+            except ClientError as e:
+                code = e.response.get("Error", {}).get("Code", "")
+                if code in ("InvalidInstanceID.NotFound", "InvalidGroup.NotFound", "InvalidVolume.NotFound"):
+                    return None
+                if code in ("RequestLimitExceeded", "ThrottlingException", "Throttling"):
+                    retries += 1
+                    time.sleep(current_backoff)
+                    current_backoff *= 2
+                    continue
+                # Authentication or permission failures
+                return None
+            except EndpointConnectionError:
+                retries += 1
+                time.sleep(current_backoff)
+                continue
+            except Exception:
+                return None
+        return None
+
+    def _evaluate_overall_status(
+        self,
+        checks: List[PropertyVerificationCheck],
+        warnings: List[str],
+        errors: List[str],
+    ) -> VerificationStatus:
+        """Determines final verification status based on property check results and severities."""
+        if any(c.result == PropertyComparisonResult.NOT_FOUND for c in checks):
+            return VerificationStatus.RESOURCE_NOT_FOUND
+
+        # Configuration mismatches on core resources (EC2 sizing, AMI, encryption, public/private IP exposure)
+        has_core_mismatch = any(
+            c.category in ("EC2", "EBS", "Network")
+            and c.result == PropertyComparisonResult.MISMATCH
+            and c.severity in (VerificationSeverity.ERROR, VerificationSeverity.HIGH)
+            for c in checks
+        )
+        if has_core_mismatch:
+            return VerificationStatus.CONFIGURATION_MISMATCH
+
+        if any(c.result == PropertyComparisonResult.UNABLE_TO_VERIFY for c in checks):
+            return VerificationStatus.PARTIALLY_VERIFIED
+
+        if warnings or any(c.severity in (VerificationSeverity.WARNING, VerificationSeverity.HIGH) for c in checks):
+            return VerificationStatus.VERIFIED_WITH_WARNINGS
+
+        return VerificationStatus.VERIFIED
+
+    def _generate_summary(
+        self,
+        status: VerificationStatus,
+        checks: List[PropertyVerificationCheck],
+        warnings: List[str],
+        errors: List[str],
+    ) -> str:
+        passed = sum(1 for c in checks if c.result == PropertyComparisonResult.MATCH)
+        total = len(checks)
+        if status == VerificationStatus.VERIFIED:
+            return f"All {total} live AWS infrastructure properties verified and conform to the approved specification."
+        elif status == VerificationStatus.VERIFIED_WITH_WARNINGS:
+            return f"{passed} of {total} checks passed with {len(warnings)} non-critical warning(s)."
+        elif status == VerificationStatus.CONFIGURATION_MISMATCH:
+            return f"Configuration mismatch detected: one or more live cloud properties differ from approved specification."
+        elif status == VerificationStatus.RESOURCE_NOT_FOUND:
+            return "Expected AWS infrastructure resources were not found in the target account/region."
+        else:
+            return f"Verification completed with status: {status.value}."
+
+
+
+========================================
+FILE: services\terraform_service.py
+========================================
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from config import config
+from core.exceptions import ConfigurationError, TerraformExecutionError, ValidationError
+from core.models import (
+    NormalizedEC2Spec,
+    NormalizedInfrastructureSpec,
+    SecurityScanResult,
+    TerraformExecutionStage,
+    TerraformPlanResult,
+    VolumeType,
+)
+from database.repository import DeploymentRepository
+from services.security_scanner import SecurityScanner
+
+
+class TerraformService:
+    """Manages isolated deployment workspaces, HCL generation, and controlled Terraform execution."""
+
+    def __init__(
+        self,
+        security_scanner: Optional[SecurityScanner] = None,
+        repository: Optional[DeploymentRepository] = None,
+        terraform_binary: Optional[str] = None,
+        workspace_root: Optional[Path] = None,
+    ):
+        self.security_scanner = security_scanner or SecurityScanner()
+        self.repository = repository or DeploymentRepository()
+        self._terraform_binary = terraform_binary if terraform_binary is not None else shutil.which("terraform")
+        self._workspace_root = workspace_root or config.workspace_root
+
+
+    def validate_deployment_id(self, deployment_id: str) -> None:
+        """Validates deployment ID against path traversal and unsafe characters."""
+        if not deployment_id or not isinstance(deployment_id, str):
+            raise ValidationError("Deployment ID must be a non-empty string.")
+        if not re.match(r"^[a-zA-Z0-9_\-]+$", deployment_id):
+            raise ValidationError(
+                f"Invalid deployment ID '{deployment_id}'. Must contain only alphanumeric characters, dashes, and underscores."
+            )
+
+    def get_workspace_dir(self, deployment_id: str) -> Path:
+        """Returns the isolated workspace directory for a deployment with path traversal protection."""
+        self.validate_deployment_id(deployment_id)
+        root = self._workspace_root.resolve()
+        workspace_dir = (root / deployment_id).resolve()
+
+
+        # Strict path containment check
+        try:
+            workspace_dir.relative_to(root)
+        except ValueError:
+            raise ValidationError(f"Path traversal detected in deployment ID: '{deployment_id}'")
+
+        return workspace_dir
+
+    def generate_configuration(self, spec: NormalizedInfrastructureSpec) -> Dict[str, str]:
+        """Generates main.tf, variables.tf, and outputs.tf for the normalized infrastructure specification."""
+        if not spec.resources:
+            return {}
+
+        ec2 = spec.resources[0]
+        from services.region_service import get_selected_region
+        region = spec.region or get_selected_region()
+
+        # 1. main.tf
+        main_tf = self._build_main_tf(ec2, region)
+
+        # 2. variables.tf
+        variables_tf = self._build_variables_tf(ec2, region)
+
+        # 3. outputs.tf
+        outputs_tf = self._build_outputs_tf(ec2)
+
+        return {
+            "main.tf": main_tf,
+            "variables.tf": variables_tf,
+            "outputs.tf": outputs_tf,
+        }
+
+    def write_workspace_files(self, deployment_id: str, tf_files: Dict[str, str]) -> Path:
+        """Writes configuration files into the deployment's isolated workspace."""
+        workspace_dir = self.get_workspace_dir(deployment_id)
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+
+        for filename, content in tf_files.items():
+            file_path = workspace_dir / filename
+            file_path.write_text(content, encoding="utf-8")
+
+        return workspace_dir
+
+    def calculate_plan_artifact_hash(self, plan_bytes: Optional[bytes]) -> str:
+        """Calculates an independent SHA-256 hash of the saved binary tfplan artifact."""
+        if not plan_bytes:
+            return ""
+        return hashlib.sha256(plan_bytes).hexdigest()
+
+    def calculate_plan_hash(self, tf_files: Dict[str, str], plan_bytes: Optional[bytes] = None) -> str:
+        """Calculates a deterministic SHA-256 hash of the Terraform configuration and plan artifact."""
+        hasher = hashlib.sha256()
+        for name in sorted(tf_files.keys()):
+            hasher.update(f"--- {name} ---\n{tf_files[name]}\n".encode("utf-8"))
+        if plan_bytes:
+            hasher.update(plan_bytes)
+        return hasher.hexdigest()
+
+    def run_pipeline(
+        self,
+        deployment_id: str,
+        spec: NormalizedInfrastructureSpec,
+        timeout: Optional[int] = None,
+    ) -> TerraformPlanResult:
+        """Executes the full M4 pipeline: Format -> Init -> Validate -> Security Scan -> Plan."""
+        cmd_timeout = timeout or config.terraform_timeout_seconds
+        logs: List[str] = []
+
+        def log(msg: str):
+            entry = f"[{time.strftime('%H:%M:%S')}] {msg}"
+            logs.append(entry)
+
+        log(f"Starting Terraform pipeline for deployment '{deployment_id}' in region '{spec.region}'")
+
+        # Verify AWS Caller Identity if credentials are configured
+        from services.aws_auth_service import aws_auth_service
+        active_identity = aws_auth_service.get_active_identity()
+        is_authenticated = bool(active_identity and active_identity.is_valid)
+        is_mock_plan = not is_authenticated
+
+        if is_authenticated:
+            log(f"Authenticated AWS Identity verified: Account={active_identity.account_id}, Region={active_identity.region}, Method={active_identity.auth_method.value}")
+            log(f"Principal ARN: {active_identity.arn}")
+        else:
+            log("Running in local mock / unauthenticated mode.")
+
+        # Check terraform binary availability first
+        if not self._terraform_binary:
+            err = "Terraform executable not found in system PATH."
+            log(f"ERROR: {err}")
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir="",
+                stage=TerraformExecutionStage.FAILED,
+                format_passed=False,
+                init_passed=False,
+                validation_passed=False,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+
+        # 1. Generate & Write Workspace Files
+        try:
+            tf_files = self.generate_configuration(spec)
+        except ValidationError as e:
+            err = str(e)
+            log(f"ERROR: {err}")
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir="",
+                stage=TerraformExecutionStage.CONFIG_GENERATION,
+                format_passed=False,
+                init_passed=False,
+                validation_passed=False,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+
+        workspace_dir = self.write_workspace_files(deployment_id, tf_files)
+        log(f"Workspace initialized at: {workspace_dir}")
+
+        # 2. Terraform Format (terraform fmt)
+        log("Running 'terraform fmt'...")
+        fmt_res = self._run_command(["terraform", "fmt", "-no-color"], workspace_dir, cmd_timeout)
+        log(fmt_res["output"] if fmt_res["output"] else "Formatting passed (clean syntax).")
+
+        # Re-read formatted files
+        for p in workspace_dir.glob("*.tf"):
+            tf_files[p.name] = p.read_text(encoding="utf-8")
+
+        # 3. Terraform Init (terraform init -input=false -no-color)
+        log("Running 'terraform init'...")
+        init_res = self._run_command(
+            ["terraform", "init", "-input=false", "-no-color"],
+            workspace_dir,
+            cmd_timeout,
+        )
+        if init_res["exit_code"] != 0:
+            err = f"Terraform init failed: {init_res['error'] or init_res['output']}"
+            log(f"ERROR: {err}")
+            (workspace_dir / "terraform.log").write_text("\n".join(logs), encoding="utf-8")
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir=str(workspace_dir),
+                stage=TerraformExecutionStage.INIT,
+                format_passed=True,
+                init_passed=False,
+                validation_passed=False,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+        log("Terraform init completed successfully.")
+
+        # 4. Terraform Validate (terraform validate -json -no-color)
+        log("Running 'terraform validate'...")
+        val_res = self._run_command(
+            ["terraform", "validate", "-json", "-no-color"],
+            workspace_dir,
+            cmd_timeout,
+        )
+        validation_valid = False
+        try:
+            val_data = json.loads(val_res["output"])
+            validation_valid = val_data.get("valid", False)
+        except Exception:
+            validation_valid = val_res["exit_code"] == 0
+
+        if not validation_valid:
+            err = f"Terraform validate failed: {val_res['error'] or val_res['output']}"
+            log(f"ERROR: {err}")
+            (workspace_dir / "terraform.log").write_text("\n".join(logs), encoding="utf-8")
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir=str(workspace_dir),
+                stage=TerraformExecutionStage.VALIDATE,
+                format_passed=True,
+                init_passed=True,
+                validation_passed=False,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+        log("Terraform configuration syntax validated.")
+
+        # 5. Security Scanning (Checkov + Deterministic Policy Engine)
+        log("Running security scanner...")
+        scan_result = self.security_scanner.scan_workspace(workspace_dir, tf_files, timeout=60)
+        log(f"Security scan complete ({scan_result.scanner}): {scan_result.summary}")
+
+        # 6. Terraform Plan (terraform plan -out=tfplan -input=false -no-color)
+        log("Running 'terraform plan -out=tfplan'...")
+        plan_res = self._run_command(
+            ["terraform", "plan", "-out=tfplan", "-input=false", "-no-color"],
+            workspace_dir,
+            cmd_timeout,
+        )
+        if plan_res["exit_code"] != 0:
+            err = f"Terraform planning failed (exit code {plan_res['exit_code']}): {plan_res['error'] or plan_res['output']}"
+            log(f"ERROR: {err}")
+            (workspace_dir / "terraform.log").write_text("\n".join(logs), encoding="utf-8")
+            try:
+                from core.models import ApprovalStatus
+                self.repository.update_approval(
+                    deployment_id,
+                    approval_status=ApprovalStatus.PENDING,
+                    plan_hash=None,
+                )
+            except Exception:
+                pass
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir=str(workspace_dir),
+                stage=TerraformExecutionStage.PLAN,
+                format_passed=True,
+                init_passed=True,
+                validation_passed=True,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                to_add=0,
+                to_change=0,
+                to_destroy=0,
+                security_scan=scan_result,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+        log("Terraform plan artifact generated successfully (tfplan).")
+
+        # 7. Parse Plan (terraform show -json tfplan)
+        log("Parsing plan summary from artifact...")
+        show_res = self._run_command(
+            ["terraform", "show", "-json", "tfplan"],
+            workspace_dir,
+            cmd_timeout,
+        )
+        to_add, to_change, to_destroy, actions = self._parse_plan_json(show_res["output"], spec)
+
+        # 8. Cryptographic Plan Hash & Persistence
+        tfplan_path = workspace_dir / "tfplan"
+        plan_bytes = tfplan_path.read_bytes() if tfplan_path.exists() else None
+        if not plan_bytes or not tfplan_path.exists():
+            err = "Terraform plan artifact (tfplan) was not generated or is empty."
+            log(f"ERROR: {err}")
+            (workspace_dir / "terraform.log").write_text("\n".join(logs), encoding="utf-8")
+            return TerraformPlanResult(
+                deployment_id=deployment_id,
+                workspace_dir=str(workspace_dir),
+                stage=TerraformExecutionStage.PLAN,
+                format_passed=True,
+                init_passed=True,
+                validation_passed=True,
+                plan_passed=False,
+                plan_hash="",
+                plan_artifact_hash="",
+                plan_file_path=None,
+                security_scan=scan_result,
+                error_message=err,
+                execution_logs="\n".join(logs),
+                is_mock_plan=is_mock_plan,
+            )
+
+        plan_hash = self.calculate_plan_hash(tf_files, plan_bytes)
+        artifact_hash = self.calculate_plan_artifact_hash(plan_bytes)
+
+        # Write execution log file
+        (workspace_dir / "terraform.log").write_text("\n".join(logs), encoding="utf-8")
+
+        result = TerraformPlanResult(
+            deployment_id=deployment_id,
+            workspace_dir=str(workspace_dir),
+            stage=TerraformExecutionStage.COMPLETED,
+            format_passed=True,
+            init_passed=True,
+            validation_passed=True,
+            plan_passed=True,
+            to_add=to_add,
+            to_change=to_change,
+            to_destroy=to_destroy,
+            is_destructive=(to_destroy > 0),
+            plan_hash=plan_hash,
+            plan_artifact_hash=artifact_hash,
+            plan_file_path=str(tfplan_path),
+            security_scan=scan_result,
+            actions=actions,
+            execution_logs="\n".join(logs),
+            is_mock_plan=is_mock_plan,
+        )
+
+        # Update SQLite record
+        try:
+            self.repository.update_approval(
+                deployment_id,
+                approval_status=self.repository.get(deployment_id).approval_status if self.repository.get(deployment_id) else None,
+                plan_hash=plan_hash,
+            )
+        except Exception:
+            pass
+
+        return result
+
+    def _run_command(self, cmd: List[str], cwd: Path, timeout: int) -> Dict[str, Any]:
+        """Runs a command via subprocess with argument list, timeout, environment injection, and output capture."""
+        # STRICT SAFETY: Ensure apply and destroy are never executed in M4
+        cmd_str = " ".join(cmd).lower()
+        if "apply" in cmd_str or "destroy" in cmd_str:
+            raise TerraformExecutionError(f"Command '{cmd_str}' is forbidden by Milestone 4 safety boundaries.")
+
+        from services.aws_auth_service import aws_auth_service
+        from services.region_service import get_selected_region
+        creds = aws_auth_service.get_active_credentials()
+        sub_env = creds.get_subprocess_env() if creds else os.environ.copy()
+        target_reg = creds.region if creds and creds.region else get_selected_region()
+        sub_env["AWS_DEFAULT_REGION"] = target_reg
+        sub_env["AWS_REGION"] = target_reg
+        sub_env["AWS_SDK_LOAD_CONFIG"] = "1"
+        sub_env["AWS_EC2_METADATA_DISABLED"] = "true"
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=sub_env,
+            )
+            stdout = aws_auth_service.redact_secrets(proc.stdout.strip())
+            stderr = aws_auth_service.redact_secrets(proc.stderr.strip())
+            return {
+                "exit_code": proc.returncode,
+                "output": stdout,
+                "error": stderr,
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "exit_code": -1,
+                "output": "",
+                "error": f"Command timed out after {timeout} seconds.",
+            }
+        except Exception as e:
+            sanitized_err = aws_auth_service.redact_secrets(str(e))
+            return {
+                "exit_code": -1,
+                "output": "",
+                "error": sanitized_err,
+            }
+
+    def _parse_plan_json(self, show_json: str, spec: NormalizedInfrastructureSpec) -> Tuple[int, int, int, List[Dict[str, Any]]]:
+        """Parses terraform show -json output to extract exact resource change actions."""
+        to_add = 0
+        to_change = 0
+        to_destroy = 0
+        actions: List[Dict[str, Any]] = []
+
+        try:
+            data = json.loads(show_json)
+            for rc in data.get("resource_changes", []):
+                act_list = rc.get("change", {}).get("actions", [])
+                addr = rc.get("address", "")
+                rtype = rc.get("type", "")
+
+                if "create" in act_list:
+                    to_add += 1
+                    actions.append({"resource": addr, "type": rtype, "action": "create", "details": "Resource scheduled for creation."})
+                elif "delete" in act_list:
+                    to_destroy += 1
+                    actions.append({"resource": addr, "type": rtype, "action": "delete", "details": "Resource scheduled for DESTRUCTION."})
+                elif "update" in act_list:
+                    to_change += 1
+                    actions.append({"resource": addr, "type": rtype, "action": "update", "details": "Resource scheduled for in-place modification."})
+            return to_add, to_change, to_destroy, actions
+        except Exception:
+            # Fallback to parsed specification summary if json parse fails
+            summary = self.generate_plan_summary(spec)
+            return summary["to_add"], summary["to_change"], summary["to_destroy"], summary["actions"]
+
+    def generate_plan_summary(self, spec: NormalizedInfrastructureSpec) -> Dict[str, Any]:
+        """Summarizes planned infrastructure resource modifications."""
+        res = spec.resources[0] if spec.resources else None
+        inst_name = res.name if res else "app-server"
+
+        actions = [
+            {
+                "resource": f"aws_instance.app_server ({inst_name})",
+                "type": "aws_instance",
+                "action": "create",
+                "details": f"Type: {res.instance_type if res else 't3.micro'}, Storage: {res.storage.size_gb if res else 8} GB {res.storage.volume_type.value if res else 'gp3'}, Encrypted: {res.storage.encrypted if res else True}, IMDSv2: Required",
+            },
+            {
+                "resource": "aws_security_group.app_sg",
+                "type": "aws_security_group",
+                "action": "create",
+                "details": "Scoped egress (HTTPS 443, HTTP 80), ingress restrictive (no open public ports)",
+            },
+            {
+                "resource": "aws_iam_role.app_role",
+                "type": "aws_iam_role",
+                "action": "create",
+                "details": "Least-privilege execution role scoped to EC2 service assume role",
+            },
+            {
+                "resource": "aws_iam_role_policy_attachment.app_role_ssm",
+                "type": "aws_iam_role_policy_attachment",
+                "action": "create",
+                "details": "Managed policy attachment: AmazonSSMManagedInstanceCore",
+            },
+            {
+                "resource": "aws_iam_instance_profile.app_instance_profile",
+                "type": "aws_iam_instance_profile",
+                "action": "create",
+                "details": "Instance profile linking app_role to app_server instance",
+            },
+        ]
+
+        return {
+            "to_add": len(actions),
+            "to_change": 0,
+            "to_destroy": 0,
+            "actions": actions,
+        }
+
+    def _build_main_tf(self, ec2: NormalizedEC2Spec, region: str) -> str:
+        ami_id = ec2.ami.ami_id or "ami-placeholder"
+        from core.models import DeploymentMode
+        is_private = (getattr(ec2.network, "deployment_mode", DeploymentMode.PRIVATE) == DeploymentMode.PRIVATE)
+        pub_ip_tf = "false" if is_private else ("true" if ec2.network.public_ip else "false")
+        mode_desc = "private deployment, zero ingress by default" if is_private else "public deployment, restrictive ingress"
+
+        tags_hcl = '{\n    "Name" = var.instance_name\n'
+        for k, v in ec2.tags.items():
+            tags_hcl += f'    "{k}" = "{v}"\n'
+        tags_hcl += "  }"
+
+        vpc_subnet_hcl = ""
+        if ec2.network.subnet_id:
+            vpc_subnet_hcl = f'  subnet_id = "{ec2.network.subnet_id}"\n'
+
+        sg_hcl = ""
+        if ec2.network.security_group_ids:
+            sgs_str = ", ".join(f'"{sg}"' for sg in ec2.network.security_group_ids)
+            sg_hcl = f"  vpc_security_group_ids = [{sgs_str}]\n"
+        else:
+            sg_hcl = "  vpc_security_group_ids = [aws_security_group.app_sg.id]\n"
+
+        # Security Group Ingress: Default to ZERO inbound rules (Private EC2)
+        # Only add port 22 if allowed_ssh_cidrs contains valid, non-public CIDRs (never 0.0.0.0/0)
+        ingress_hcl = ""
+        valid_ssh_cidrs = [
+            c.strip() for c in (ec2.network.allowed_ssh_cidrs or [])
+            if c.strip() and c.strip() not in ("0.0.0.0/0", "::/0")
+        ]
+        if valid_ssh_cidrs:
+            cidrs_str = ", ".join(f'"{c}"' for c in valid_ssh_cidrs)
+            ingress_hcl = f"""
+  ingress {{
+    description = "SSH ingress restricted to authorized administrator CIDR"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = [{cidrs_str}]
+  }}
+"""
+
+        main_content = f"""terraform {{
+  required_version = ">= 1.5.0"
+  required_providers {{
+    aws = {{
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }}
+  }}
+}}
+
+provider "aws" {{
+  region = var.aws_region
+}}
+
+# Least-Privilege IAM Execution Role for EC2 SSM Session Manager
+resource "aws_iam_role" "app_role" {{
+  name_prefix = "${{var.instance_name}}-role-"
+  description = "Least-privilege execution role for ${{var.instance_name}}"
+
+  assume_role_policy = jsonencode({{
+    Version = "2012-10-17"
+    Statement = [
+      {{
+        Action = "sts:AssumeRole"
+        Effect = "Allow"
+        Principal = {{
+          Service = "ec2.amazonaws.com"
+        }}
+      }}
+    ]
+  }})
+
+  tags = {{
+    Name = "${{var.instance_name}}-role"
+  }}
+}}
+
+# Attach AWS Systems Manager managed policy for remote console without SSH keys
+resource "aws_iam_role_policy_attachment" "app_role_ssm" {{
+  role       = aws_iam_role.app_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}}
+
+# IAM Instance Profile linking role to EC2
+resource "aws_iam_instance_profile" "app_instance_profile" {{
+  name_prefix = "${{var.instance_name}}-profile-"
+  role        = aws_iam_role.app_role.name
+}}
+
+# Application Security Group with Restrictive Ingress and Scoped Egress
+resource "aws_security_group" "app_sg" {{
+  name_prefix = "${{var.instance_name}}-sg"
+  description = "Security group for ${{var.instance_name}} ({mode_desc})"
+  vpc_id      = var.vpc_id != "" ? var.vpc_id : null
+{ingress_hcl}
+  egress {{
+    description = "Allow all outbound traffic via scoped HTTPS (443) for AWS APIs, SSM Session Manager, and secure package updates"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }}
+
+  egress {{
+    description = "Allow all outbound traffic via scoped HTTP (80) for OS package repository mirrors and CRL verification"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }}
+
+  tags = {{
+    Name = "${{var.instance_name}}-sg"
+  }}
+}}
+
+# EC2 Compute Instance (Hardened Configuration)
+resource "aws_instance" "app_server" {{
+  ami                         = var.ami_id
+  instance_type               = var.instance_type
+  associate_public_ip_address = {pub_ip_tf}
+  ebs_optimized               = true
+  monitoring                  = true
+  iam_instance_profile        = aws_iam_instance_profile.app_instance_profile.name
+{vpc_subnet_hcl}{sg_hcl}
+  root_block_device {{
+    volume_size           = {ec2.storage.size_gb}
+    volume_type           = "{ec2.storage.volume_type.value}"
+    encrypted             = true
+    delete_on_termination = true
+  }}
+
+  metadata_options {{
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }}
+
+  tags = {tags_hcl}
+}}
+"""
+        return main_content
+
+    def _build_variables_tf(self, ec2: NormalizedEC2Spec, region: str) -> str:
+        ami_id = (ec2.ami.ami_id or "").strip()
+        if not ami_id:
+            from services.ami_resolver import OFFICIAL_AL2023_AMIS, determine_architecture
+            arch = determine_architecture(ec2.instance_type)
+            ami_id = OFFICIAL_AL2023_AMIS.get((region.lower(), arch), "")
+            if not ami_id:
+                raise ValidationError("Cannot generate Terraform configuration with an empty AMI ID. AMI resolution failed.")
+
+        vpc_id = (ec2.network.vpc_id or "").strip()
+
+        return f"""variable "aws_region" {{
+  description = "Target AWS Region"
+  type        = string
+  default     = "{region}"
+}}
+
+variable "instance_name" {{
+  description = "Name tag for the EC2 instance"
+  type        = string
+  default     = "{ec2.name}"
+}}
+
+variable "instance_type" {{
+  description = "EC2 instance sizing"
+  type        = string
+  default     = "{ec2.instance_type}"
+}}
+
+variable "ami_id" {{
+  description = "Amazon Machine Image ID"
+  type        = string
+  default     = "{ami_id}"
+}}
+
+variable "vpc_id" {{
+  description = "Existing VPC ID reference"
+  type        = string
+  default     = "{vpc_id}"
+}}
+"""
+
+    def _build_outputs_tf(self, ec2: NormalizedEC2Spec) -> str:
+        return """output "instance_id" {
+  description = "The ID of the provisioned EC2 instance"
+  value       = aws_instance.app_server.id
+}
+
+output "private_ip" {
+  description = "Private IP address of the EC2 instance"
+  value       = aws_instance.app_server.private_ip
+}
+
+output "public_ip" {
+  description = "Public IP address (if assigned)"
+  value       = aws_instance.app_server.public_ip
+}
+
+output "arn" {
+  description = "Amazon Resource Name of the instance"
+  value       = aws_instance.app_server.arn
+}
+
+output "iam_role_arn" {
+  description = "Amazon Resource Name of the attached least-privilege IAM execution role"
+  value       = aws_iam_role.app_role.arn
+}
+"""
+

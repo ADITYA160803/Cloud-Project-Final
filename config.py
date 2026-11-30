@@ -15,9 +15,9 @@ load_dotenv(BASE_DIR / ".env")
 class AppConfig:
     """Application configuration for Cloud-Chat V2.
 
-    Strictly enforces safe defaults:
+        Strictly enforces safe defaults:
     - Mock mode is ENABLED by default.
-    - Real Terraform apply is DISABLED by default.
+    - Real AWS Boto3 deployment is DISABLED by default.
     """
 
     # AI Configuration
@@ -41,8 +41,8 @@ class AppConfig:
     enable_mock_mode: bool = field(
         default_factory=lambda: os.getenv("ENABLE_MOCK_MODE", "True").lower() in ("true", "1", "yes")
     )
-    enable_real_terraform_apply: bool = field(
-        default_factory=lambda: os.getenv("ENABLE_REAL_TERRAFORM_APPLY", "False").lower() in ("true", "1", "yes")
+    enable_real_boto3_deploy: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_REAL_BOTO3_DEPLOY", "False").lower() in ("true", "1", "yes")
     )
 
     # AWS Defaults
@@ -59,12 +59,11 @@ class AppConfig:
     )
 
     # Performance & Timeouts
-    terraform_timeout_seconds: int = 180
     command_timeout_seconds: int = 60
 
     def is_real_deployment_allowed(self) -> bool:
         """Check if real deployment is deliberately allowed and mock mode disabled."""
-        return self.enable_real_terraform_apply and not self.enable_mock_mode
+        return self.enable_real_boto3_deploy and not self.enable_mock_mode
 
 
 # Singleton configuration instance

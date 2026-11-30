@@ -508,6 +508,181 @@ class DeploymentRepository:
         finally:
             conn.close()
 
+    def upsert_resource_checkpoint(
+        self,
+        deployment_id: str,
+        step_key: str,
+        step_index: int,
+        stage: str,
+        operation: str,
+        resource_type: str,
+        resource_name: str,
+        region: str,
+        configuration: Dict[str, Any],
+        explanation: str,
+    ) -> Dict[str, Any]:
+        """Creates or updates checkpoint metadata without altering existing approval/execution status."""
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO resource_checkpoints (
+                        deployment_id, step_key, step_index, stage, operation,
+                        resource_type, resource_name, region, configuration,
+                        explanation, approval_status, execution_status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', ?, ?)
+                    ON CONFLICT(deployment_id, step_key) DO UPDATE SET
+                        step_index = excluded.step_index,
+                        stage = excluded.stage,
+                        operation = excluded.operation,
+                        resource_type = excluded.resource_type,
+                        resource_name = excluded.resource_name,
+                        region = excluded.region,
+                        configuration = excluded.configuration,
+                        explanation = excluded.explanation,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        deployment_id,
+                        step_key,
+                        step_index,
+                        stage,
+                        operation,
+                        resource_type,
+                        resource_name,
+                        region,
+                        json.dumps(configuration or {}),
+                        explanation,
+                        now,
+                        now,
+                    ),
+                )
+            return self.get_resource_checkpoint(deployment_id, step_key) or {}
+        except Exception as e:
+            raise DatabaseError(f"Failed to upsert resource checkpoint '{step_key}': {e}") from e
+        finally:
+            conn.close()
+
+    def get_resource_checkpoint(self, deployment_id: str, step_key: str) -> Optional[Dict[str, Any]]:
+        """Fetches a single resource checkpoint by deployment_id and step_key."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM resource_checkpoints WHERE deployment_id = ? AND step_key = ?",
+                (deployment_id, step_key),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["configuration"] = json.loads(d["configuration"]) if d.get("configuration") else {}
+            return d
+        except Exception as e:
+            raise DatabaseError(f"Failed to fetch resource checkpoint '{step_key}': {e}") from e
+        finally:
+            conn.close()
+
+    def list_resource_checkpoints(self, deployment_id: str) -> List[Dict[str, Any]]:
+        """Lists all resource checkpoints for a deployment ordered by step_index."""
+        conn = self._get_conn()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM resource_checkpoints WHERE deployment_id = ? ORDER BY step_index ASC, created_at ASC",
+                (deployment_id,),
+            )
+            rows = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                d["configuration"] = json.loads(d["configuration"]) if d.get("configuration") else {}
+                rows.append(d)
+            return rows
+        except Exception as e:
+            raise DatabaseError(f"Failed to list resource checkpoints for '{deployment_id}': {e}") from e
+        finally:
+            conn.close()
+
+    def set_resource_checkpoint_approval(
+        self,
+        deployment_id: str,
+        step_key: str,
+        approval_status: str,
+    ) -> bool:
+        """Sets explicit operator approval ('approved' or 'rejected') for ONE specific resource checkpoint."""
+        clean_status = (approval_status or "").strip().lower()
+        if clean_status not in ("approved", "rejected", "pending"):
+            raise ValueError(f"Invalid resource checkpoint approval status: {approval_status}")
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE resource_checkpoints
+                    SET approval_status = ?, updated_at = ?
+                    WHERE deployment_id = ? AND step_key = ?
+                    """,
+                    (clean_status, now, deployment_id, step_key),
+                )
+                return cursor.rowcount > 0
+        except Exception as e:
+            raise DatabaseError(f"Failed to set resource approval for '{step_key}': {e}") from e
+        finally:
+            conn.close()
+
+    def mark_resource_checkpoint_created(
+        self,
+        deployment_id: str,
+        step_key: str,
+        aws_resource_id: str,
+    ) -> bool:
+        """Marks a specific resource checkpoint as CREATED and stores its AWS resource ID."""
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE resource_checkpoints
+                    SET execution_status = 'created', aws_resource_id = ?, error_message = NULL, updated_at = ?
+                    WHERE deployment_id = ? AND step_key = ?
+                    """,
+                    (aws_resource_id, now, deployment_id, step_key),
+                )
+                return cursor.rowcount > 0
+        except Exception as e:
+            raise DatabaseError(f"Failed to mark checkpoint '{step_key}' created: {e}") from e
+        finally:
+            conn.close()
+
+    def mark_resource_checkpoint_failed(
+        self,
+        deployment_id: str,
+        step_key: str,
+        error_message: str,
+    ) -> bool:
+        """Marks a specific resource checkpoint as FAILED."""
+        conn = self._get_conn()
+        now = datetime.now(timezone.utc).isoformat()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE resource_checkpoints
+                    SET execution_status = 'failed', error_message = ?, updated_at = ?
+                    WHERE deployment_id = ? AND step_key = ?
+                    """,
+                    (error_message, now, deployment_id, step_key),
+                )
+                return cursor.rowcount > 0
+        except Exception as e:
+            raise DatabaseError(f"Failed to mark checkpoint '{step_key}' failed: {e}") from e
+        finally:
+            conn.close()
+
     def _row_to_record(self, row: Any) -> DeploymentRecord:
         """Converts an SQLite row into a typed DeploymentRecord."""
         keys = row.keys() if hasattr(row, "keys") else []

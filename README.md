@@ -7,15 +7,15 @@ Cloud-Chat V2 is a streamlined, AI-powered platform for deploying AWS infrastruc
 - **Frontend**: Streamlit
 - **Persistence**: SQLite (with WAL mode)
 - **AI Engine**: Groq (primary) / Google Gemini (optional)
-- **IaC Engine**: Terraform (isolated per-deployment workspaces)
-- **Security**: Deterministic policy checks & Checkov
+- **Deployment Engine**: Direct AWS Boto3 API provisioning
+- **Security**: Deterministic specification policy checks
 - **Verification**: Boto3 independent read-only AWS inspection
 
 ## Safe Defaults
 
 By default:
 - `ENABLE_MOCK_MODE=True` (no real AWS operations are executed)
-- `ENABLE_REAL_TERRAFORM_APPLY=False` (real Terraform apply requires explicit operator enablement)
+- `ENABLE_REAL_BOTO3_DEPLOY=False` (real Boto3 deployment requires explicit operator enablement)
 
 ## Quick Start
 

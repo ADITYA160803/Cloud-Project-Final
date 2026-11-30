@@ -39,6 +39,46 @@ def determine_architecture(instance_type: str) -> str:
     return "x86_64"
 
 
+def _resolve_os_query(os_preference: str, arch: str) -> Optional[Tuple[list[str], str, str, Optional[str]]]:
+    """Maps an OS preference and architecture to (owners, name_pattern, canonical_label, expected_owner)."""
+    os_lower = (os_preference or "").strip().lower()
+    if "ubuntu" in os_lower:
+        ubuntu_arch = "amd64" if arch == "x86_64" else "arm64"
+        if "24.04" in os_lower or "noble" in os_lower:
+            return (
+                ["099720109477"],
+                f"ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-{ubuntu_arch}-server-*",
+                "Ubuntu 24.04",
+                "099720109477",
+            )
+        if "20.04" in os_lower or "focal" in os_lower:
+            return (
+                ["099720109477"],
+                f"ubuntu/images/hvm-ssd/ubuntu-focal-20.04-{ubuntu_arch}-server-*",
+                "Ubuntu 20.04",
+                "099720109477",
+            )
+        return (
+            ["099720109477"],
+            f"ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-{ubuntu_arch}-server-*",
+            "Ubuntu 22.04",
+            "099720109477",
+        )
+    if not os_lower or "amazon linux" in os_lower or "al2023" in os_lower or os_lower == "linux":
+        return (
+            ["amazon"],
+            f"al2023-ami-2023.*-kernel-*-{arch}",
+            "Amazon Linux 2023",
+            None,
+        )
+    return None
+
+
+def _is_amazon_linux_default(os_preference: str) -> bool:
+    os_lower = (os_preference or "").strip().lower()
+    return not os_lower or "amazon linux" in os_lower or "al2023" in os_lower or os_lower == "linux"
+
+
 class AMIResolver:
     """Resolves suitable AWS AMIs using read-only Boto3 calls with caching and verified regional reference fallback."""
 
@@ -112,117 +152,154 @@ class AMIResolver:
         if cache_key in _AMI_CACHE:
             return _AMI_CACHE[cache_key]
 
-        # 3. Dynamic lookup via Boto3 if client available
+        os_query = _resolve_os_query(os_preference, arch)
+        if os_query is None:
+            return AMIResolutionResult(
+                ami_id=None,
+                os_preference=os_preference,
+                architecture=arch,
+                is_explicit=False,
+                status="lookup_failed",
+                message=(
+                    f"Cannot automatically resolve an official AMI for requested OS '{os_preference}' ({arch}) in '{norm_region}'. "
+                    "Please specify an explicit AMI ID or clarify the operating system."
+                ),
+            )
+
+        owners, name_pattern, os_label, expected_owner = os_query
+
+        def _query_images(ec2_cli: Any) -> Tuple[Optional[AMIResolutionResult], bool]:
+            response = ec2_cli.describe_images(
+                Owners=owners,
+                Filters=[
+                    {"Name": "name", "Values": [name_pattern]},
+                    {"Name": "state", "Values": ["available"]},
+                    {"Name": "architecture", "Values": [arch]},
+                ],
+            )
+            images = response.get("Images", [])
+            valid_images = []
+            for img in images:
+                img_arch = img.get("Architecture", arch)
+                img_owner = img.get("OwnerId")
+                if img_arch != arch:
+                    continue
+                if expected_owner and img_owner and img_owner != expected_owner:
+                    continue
+                valid_images.append(img)
+
+            if not valid_images:
+                return None, True
+            valid_images.sort(key=lambda x: x.get("CreationDate", ""), reverse=True)
+            latest = valid_images[0]
+            res = AMIResolutionResult(
+                ami_id=latest["ImageId"],
+                image_name=latest.get("Name"),
+                os_preference=os_label,
+                architecture=latest.get("Architecture", arch),
+                owner=latest.get("OwnerId", owners[0]),
+                creation_date=latest.get("CreationDate"),
+                is_explicit=False,
+                status="resolved",
+                message=f"Resolved latest official {os_label} AMI via AWS ({latest['ImageId']}).",
+            )
+            _AMI_CACHE[cache_key] = res
+            return res, True
+
+        # 3. Dynamic lookup via Boto3 if explicit client provided
         if self._client is not None:
-            name_pattern = f"al2023-ami-2023.*-kernel-*-{arch}"
             try:
-                response = self._client.describe_images(
-                    Owners=["amazon"],
-                    Filters=[
-                        {"Name": "name", "Values": [name_pattern]},
-                        {"Name": "state", "Values": ["available"]},
-                    ],
-                )
-                images = response.get("Images", [])
-                if not images:
-                    return AMIResolutionResult(
-                        ami_id=None,
-                        os_preference=os_preference,
-                        architecture=arch,
-                        is_explicit=False,
-                        status="lookup_failed",
-                        message=f"No suitable Amazon Linux 2023 ({arch}) AMI found in region '{norm_region}'. Please specify an explicit AMI ID.",
-                    )
-                images.sort(key=lambda x: x.get("CreationDate", ""), reverse=True)
-                latest = images[0]
-                result = AMIResolutionResult(
-                    ami_id=latest["ImageId"],
-                    image_name=latest.get("Name"),
-                    os_preference=os_preference,
-                    architecture=latest.get("Architecture", arch),
-                    owner=latest.get("OwnerId", "amazon"),
-                    creation_date=latest.get("CreationDate"),
+                resolved, _ = _query_images(self._client)
+                if resolved:
+                    return resolved
+                return AMIResolutionResult(
+                    ami_id=None,
+                    os_preference=os_label,
+                    architecture=arch,
                     is_explicit=False,
-                    status="resolved",
-                    message=f"Resolved latest official Amazon Linux 2023 AMI via AWS ({latest['ImageId']}).",
+                    status="lookup_failed",
+                    message=f"No suitable {os_label} ({arch}) AMI found in region '{norm_region}'. Please specify an explicit AMI ID.",
                 )
-                _AMI_CACHE[cache_key] = result
-                return result
             except NoCredentialsError:
                 return AMIResolutionResult(
                     ami_id=None,
-                    os_preference=os_preference,
+                    os_preference=os_label,
                     architecture=arch,
                     is_explicit=False,
                     status="unresolved",
-                    message="AWS credentials not configured. Cannot verify Amazon Linux 2023 AMI without credentials.",
+                    message=f"AWS credentials not configured. Cannot verify {os_label} AMI without credentials.",
                 )
             except (BotoCoreError, ClientError) as e:
                 return AMIResolutionResult(
                     ami_id=None,
-                    os_preference=os_preference,
+                    os_preference=os_label,
                     architecture=arch,
                     is_explicit=False,
                     status="lookup_failed",
-                    message=f"AWS API error resolving AMI: {str(e)}",
+                    message=f"AWS API error resolving {os_label} AMI: {str(e)}",
                 )
 
         # 4. For default client (app runtime): try Boto3 if credentials available
         client = self._get_client(norm_region)
         if client:
-            name_pattern = f"al2023-ami-2023.*-kernel-*-{arch}"
             try:
-                response = client.describe_images(
-                    Owners=["amazon"],
-                    Filters=[
-                        {"Name": "name", "Values": [name_pattern]},
-                        {"Name": "state", "Values": ["available"]},
-                    ],
-                )
-                images = response.get("Images", [])
-                if images:
-                    images.sort(key=lambda x: x.get("CreationDate", ""), reverse=True)
-                    latest = images[0]
-                    result = AMIResolutionResult(
-                        ami_id=latest["ImageId"],
-                        image_name=latest.get("Name"),
-                        os_preference=os_preference,
-                        architecture=latest.get("Architecture", arch),
-                        owner=latest.get("OwnerId", "amazon"),
-                        creation_date=latest.get("CreationDate"),
+                resolved, _ = _query_images(client)
+                if resolved:
+                    return resolved
+                if not _is_amazon_linux_default(os_preference):
+                    return AMIResolutionResult(
+                        ami_id=None,
+                        os_preference=os_label,
+                        architecture=arch,
                         is_explicit=False,
-                        status="resolved",
-                        message=f"Resolved latest official Amazon Linux 2023 AMI via AWS ({latest['ImageId']}).",
+                        status="lookup_failed",
+                        message=(
+                            f"No official {os_label} ({arch}) AMI found in region '{norm_region}'. "
+                            "Never silently substituting Amazon Linux. Please clarify the OS or provide an explicit AMI ID."
+                        ),
                     )
-                    _AMI_CACHE[cache_key] = result
-                    return result
-            except Exception:
-                pass  # Fall back to verified regional reference map below
+            except Exception as e:
+                if not _is_amazon_linux_default(os_preference):
+                    return AMIResolutionResult(
+                        ami_id=None,
+                        os_preference=os_label,
+                        architecture=arch,
+                        is_explicit=False,
+                        status="lookup_failed",
+                        message=(
+                            f"Could not resolve official {os_label} ({arch}) AMI in region '{norm_region}': {e}. "
+                            "Please clarify the OS or provide an explicit AMI ID."
+                        ),
+                    )
 
-        # 5. Verified official regional reference fallback (in Mock Mode or when AWS credentials unavailable)
-        ref_ami = OFFICIAL_AL2023_AMIS.get((norm_region.lower(), arch))
-        if ref_ami:
-            result = AMIResolutionResult(
-                ami_id=ref_ami,
-                image_name=f"al2023-ami-2023-kernel-default-{arch}",
-                os_preference=os_preference,
-                architecture=arch,
-                owner="amazon",
-                is_explicit=False,
-                status="resolved",
-                message=f"Resolved verified official Amazon Linux 2023 AMI for {norm_region} ({ref_ami}).",
-            )
-            _AMI_CACHE[cache_key] = result
-            return result
+        # 5. Verified official regional reference fallback (ONLY for Amazon Linux 2023)
+        if _is_amazon_linux_default(os_preference):
+            ref_ami = OFFICIAL_AL2023_AMIS.get((norm_region.lower(), arch))
+            if ref_ami:
+                result = AMIResolutionResult(
+                    ami_id=ref_ami,
+                    image_name=f"al2023-ami-2023-kernel-default-{arch}",
+                    os_preference=os_label,
+                    architecture=arch,
+                    owner="amazon",
+                    is_explicit=False,
+                    status="resolved",
+                    message=f"Resolved verified official Amazon Linux 2023 AMI for {norm_region} ({ref_ami}).",
+                )
+                _AMI_CACHE[cache_key] = result
+                return result
 
-        # 6. Lookup failed: Region unknown and dynamic lookup unavailable
+        # 6. Lookup failed: never silently substitute Amazon Linux for another requested OS
         return AMIResolutionResult(
             ami_id=None,
-            os_preference=os_preference,
+            os_preference=os_label,
             architecture=arch,
             is_explicit=False,
             status="lookup_failed",
-            message=f"Could not resolve an Amazon Linux 2023 ({arch}) AMI for unsupported region '{norm_region}'. Please specify an explicit AMI ID.",
+            message=(
+                f"Could not resolve an official {os_label} ({arch}) AMI for region '{norm_region}'. "
+                "Please specify an explicit AMI ID or clarify the operating system."
+            ),
         )
 
     def _verify_explicit_ami(self, region: str, ami_id: str, arch: str) -> AMIResolutionResult:

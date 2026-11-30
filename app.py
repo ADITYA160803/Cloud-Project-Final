@@ -13,13 +13,13 @@ from ui.resources_view import render_resources_view
 from ui.saved_plans_view import render_saved_plans_view
 from ui.settings_view import render_settings_view
 from ui.terraform_code_view import render_terraform_code_view
-from ui.theme import apply_theme, get_effective_region
+from ui.theme import apply_theme, get_effective_region, icon, status_dot
 from ui.verification_view import render_verification_view
 
 # Streamlit Page Configuration
 st.set_page_config(
     page_title="Cloud-Chat V2",
-    page_icon="☁️",
+    page_icon="☁",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -52,15 +52,14 @@ def main():
 
     # Fixed Left Sidebar Branding
     st.sidebar.markdown(
-        """
-        <div style="padding: 10px 0 16px 0;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: 24px;">☁️</span>
-                <span style="font-size: 20px; font-weight: 700; color: #818cf8;">Cloud-Chat</span>
+        f"""
+        <div class="cc-brand">
+            <div class="cc-brand-row">
+                <div class="cc-brand-mark">{icon("cloud", size=16)}</div>
+                <span class="cc-brand-name">Cloud-Chat</span>
+                <span class="cc-brand-ver">V2</span>
             </div>
-            <div style="font-size: 11px; color: #94a3b8; margin-top: 2px;">
-                AI to AWS with Terraform
-            </div>
+            <div class="cc-brand-sub">AWS provisioning with Boto3</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -68,50 +67,50 @@ def main():
 
     # Sidebar Navigation Items — Exactly Four Pages
     sidebar_items = [
-        "💬 New Deployment",
-        "🚀 Deployments",
-        "📜 Deployment History",
-        "⚙️ Settings",
+        "New Deployment",
+        "Deployments",
+        "Deployment History",
+        "Settings",
     ]
 
     # Map wizard sub-steps to sidebar items
     page_to_sidebar = {
-        "New Deployment": "💬 New Deployment",
-        "Infrastructure Intent": "💬 New Deployment",
-        "Cost Estimation": "💬 New Deployment",
-        "Terraform Configuration": "💬 New Deployment",
-        "Terraform Plan Review": "💬 New Deployment",
-        "Deployments": "🚀 Deployments",
-        "Deployment in Progress": "🚀 Deployments",
-        "Verification": "🚀 Deployments",
-        "Deployment History": "📜 Deployment History",
-        "Settings": "⚙️ Settings",
+        "New Deployment": "New Deployment",
+        "Infrastructure Intent": "New Deployment",
+        "Cost Estimation": "New Deployment",
+        "Deployment Plan": "New Deployment",
+        "Deployment Plan Review": "New Deployment",
+        "Terraform Configuration": "New Deployment",
+        "Terraform Plan Review": "New Deployment",
+        "Deployments": "Deployments",
+        "Deployment in Progress": "Deployments",
+        "Verification": "Deployments",
+        "Deployment History": "Deployment History",
+        "Settings": "Settings",
         # Legacy mappings for backward compatibility
-        "Home": "💬 New Deployment",
-        "Deployment Plans": "🚀 Deployments",
-        "My Resources": "🚀 Deployments",
+        "Home": "New Deployment",
+        "Deployment Plans": "Deployments",
+        "My Resources": "Deployments",
     }
 
     # When user clicks a sidebar item directly, route to that view
     sidebar_to_page = {
-        "💬 New Deployment": "New Deployment",
-        "🚀 Deployments": "Deployments",
-        "📜 Deployment History": "Deployment History",
-        "⚙️ Settings": "Settings",
+        "New Deployment": "New Deployment",
+        "Deployments": "Deployments",
+        "Deployment History": "Deployment History",
+        "Settings": "Settings",
     }
 
     current_page = st.session_state.get("current_page", "New Deployment")
     last_rendered = st.session_state.get("last_rendered_page", "New Deployment")
 
-    # If current_page changed programmatically (via an in-page button or workflow step),
-    # synchronize the sidebar widget value BEFORE creating the widget.
+    # Synchronize sidebar widget value BEFORE creating the widget
     if current_page != last_rendered:
-        st.session_state["nav_radio_sidebar"] = page_to_sidebar.get(current_page, "💬 New Deployment")
+        st.session_state["nav_radio_sidebar"] = page_to_sidebar.get(current_page, "New Deployment")
         st.session_state["last_rendered_page"] = current_page
 
-    # Initialize nav_radio_sidebar if not present yet
-    if "nav_radio_sidebar" not in st.session_state:
-        st.session_state["nav_radio_sidebar"] = page_to_sidebar.get(current_page, "💬 New Deployment")
+    if "nav_radio_sidebar" not in st.session_state or st.session_state["nav_radio_sidebar"] not in sidebar_items:
+        st.session_state["nav_radio_sidebar"] = page_to_sidebar.get(current_page, "New Deployment")
 
     def on_sidebar_nav_change():
         selected = st.session_state.get("nav_radio_sidebar")
@@ -120,6 +119,7 @@ def main():
             st.session_state["current_page"] = routed
             st.session_state["last_rendered_page"] = routed
 
+    st.sidebar.markdown('<div class="cc-sidebar-label">Workspace</div>', unsafe_allow_html=True)
     st.sidebar.radio(
         "Navigation",
         sidebar_items,
@@ -128,38 +128,37 @@ def main():
         label_visibility="collapsed",
     )
 
-    # Effective page to render
     current_page = st.session_state.get("current_page", "New Deployment")
 
-    # Sidebar Safety Guardrail Badges
-    st.sidebar.divider()
+    # Sidebar Safety Guardrails
     st.sidebar.markdown(
-        """
-        <div style="font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; margin-bottom: 8px;">
-            Safety Guardrails
+        '<div style="height:1px; background:var(--glass-border); margin:16px 0 12px 0;"></div>',
+        unsafe_allow_html=True,
+    )
+    st.sidebar.markdown('<div class="cc-sidebar-label">Safety guardrails</div>', unsafe_allow_html=True)
+
+    mock_dot = status_dot("accent") if config.enable_mock_mode else status_dot("warning")
+    mock_state = "Active" if config.enable_mock_mode else "Disabled"
+    apply_dot = status_dot("positive") if not config.enable_real_boto3_deploy else status_dot("negative")
+    apply_state = "Disabled" if not config.enable_real_boto3_deploy else "Enabled"
+
+    st.sidebar.markdown(
+        f"""
+        <div class="cc-guardrail-item">
+            <span class="cc-guardrail-left">{mock_dot} Mock mode</span>
+            <span class="cc-guardrail-meta">{mock_state}</span>
+        </div>
+        <div class="cc-guardrail-item">
+            <span class="cc-guardrail-left">{apply_dot} Real apply</span>
+            <span class="cc-guardrail-meta">{apply_state}</span>
+        </div>
+        <div class="cc-guardrail-item">
+            <span class="cc-guardrail-left">{icon("globe", size=14)} Region</span>
+            <span class="cc-guardrail-meta">{get_effective_region()}</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    if config.enable_mock_mode:
-        st.sidebar.markdown(
-            "<div style='background: #1e1b4b; border: 1px solid #4338ca; border-radius: 8px; padding: 6px 12px; margin-bottom: 6px; font-size: 13px; color: #c7d2fe;'>"
-            "🛡️ <b>Mock Mode: Active</b></div>",
-            unsafe_allow_html=True,
-        )
-    else:
-        st.sidebar.warning("⚠️ Mock Mode: Disabled")
-
-    if not config.enable_real_terraform_apply:
-        st.sidebar.markdown(
-            "<div style='background: #064e3b; border: 1px solid #047857; border-radius: 8px; padding: 6px 12px; font-size: 13px; color: #a7f3d0;'>"
-            "🔒 <b>Real Apply: Disabled</b></div>",
-            unsafe_allow_html=True,
-        )
-    else:
-        st.sidebar.error("🚨 Real Apply: ENABLED")
-
-    st.sidebar.caption(f"Region: {get_effective_region()}")
 
     # Render Active Page (4 core sidebar pages + seamless workflow steps)
     if current_page == "New Deployment":
@@ -174,9 +173,9 @@ def main():
         render_intent_view()
     elif current_page == "Cost Estimation":
         render_cost_view()
-    elif current_page == "Terraform Configuration":
+    elif current_page in ("Terraform Configuration", "Deployment Plan"):
         render_terraform_code_view()
-    elif current_page == "Terraform Plan Review":
+    elif current_page in ("Terraform Plan Review", "Deployment Plan Review"):
         render_plan_review_view()
     elif current_page == "Deployment in Progress":
         render_deployment_progress_view()

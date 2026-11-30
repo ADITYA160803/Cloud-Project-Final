@@ -41,10 +41,10 @@ def render_dashboard():
         st.caption("Guarantees no accidental AWS provisioning during development.")
 
     with gcol2:
-        apply_color = "red" if config.enable_real_terraform_apply else "green"
+        apply_color = "red" if config.enable_real_boto3_deploy else "green"
         st.markdown(
-            f"**Real Terraform Apply**: <span style='color:{apply_color}; font-weight:bold;'>"
-            f"{'ENABLED' if config.enable_real_terraform_apply else 'DISABLED (Protected)'}</span>",
+            f"**Real AWS Deploy**: <span style='color:{apply_color}; font-weight:bold;'>"
+            f"{'ENABLED' if config.enable_real_boto3_deploy else 'DISABLED (Protected)'}</span>",
             unsafe_allow_html=True,
         )
         st.caption("Must be deliberately enabled by operator for real cloud changes.")

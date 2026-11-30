@@ -252,9 +252,9 @@ def test_deployment_page_recovers_valid_records(tmp_path):
 def test_real_deployment_safety_defaults_unchanged(monkeypatch):
     """Test safety defaults: real deployment remains disabled by default when not overridden."""
     monkeypatch.delenv("ENABLE_MOCK_MODE", raising=False)
-    monkeypatch.delenv("ENABLE_REAL_TERRAFORM_APPLY", raising=False)
+    monkeypatch.delenv("ENABLE_REAL_BOTO3_DEPLOY", raising=False)
     from config import AppConfig
     c = AppConfig()
     assert c.enable_mock_mode is True
-    assert c.enable_real_terraform_apply is False
+    assert c.enable_real_boto3_deploy is False
     assert c.is_real_deployment_allowed() is False

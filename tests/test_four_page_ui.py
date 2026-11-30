@@ -25,11 +25,14 @@ def test_repo(tmp_path):
 # ============================================================================
 
 def test_page1_preset_examples():
-    """Verify Page 1 contains exactly three quick examples."""
-    assert len(PRESET_EXAMPLES) == 3
+    """Verify Page 1 contains quick examples including secure S3 bucket."""
+    assert len(PRESET_EXAMPLES) == 4
     assert "private" in PRESET_EXAMPLES[0].lower()
     assert "public" in PRESET_EXAMPLES[1].lower()
     assert "production" in PRESET_EXAMPLES[2].lower()
+    assert "s3" in PRESET_EXAMPLES[3].lower()
+    assert "ap-south-1" in PRESET_EXAMPLES[3].lower()
+    assert "versioning" in PRESET_EXAMPLES[3].lower()
 
 
 def test_page1_markdown_formatting_not_literal():
@@ -116,7 +119,7 @@ def test_page2_displays_current_deployment_and_progress():
         assert "Deploying" in md_texts
         assert "Completed / Failed" in md_texts
         assert "Approval Status" in md_texts
-        assert "Saved Terraform Plan Details" in md_texts
+        assert "Saved Deployment Plan Details" in md_texts
 
 
 def test_page2_relevant_config_details_extractor():
@@ -130,7 +133,7 @@ def test_page2_relevant_config_details_extractor():
             "resources": [{
                 "instance_type": "t3.small",
                 "storage": {"size_gb": 20, "volume_type": "gp3", "encrypted": True},
-                "networking": {"vpc_id": "vpc-test-1", "subnet_id": "subnet-test-1"},
+                "network": {"vpc_id": "vpc-test-1", "subnet_id": "subnet-test-1"},
             }],
         },
     )
@@ -161,22 +164,20 @@ def test_page3_deployment_history_columns_and_selection():
     with patch("streamlit.session_state", session), \
          patch("database.repository.DeploymentRepository.list_recent", return_value=[rec]), \
          patch("streamlit.text_input", return_value=""), \
-         patch("streamlit.dataframe") as mock_df, \
-         patch("streamlit.selectbox", return_value=0), \
+         patch("streamlit.selectbox", side_effect=["Date (Newest)", 0]), \
+         patch("streamlit.columns") as mock_cols, \
          patch("streamlit.markdown") as mock_md:
 
+        mock_cols.side_effect = lambda spec, *args, **kwargs: [MagicMock() for _ in range(spec if isinstance(spec, int) else len(spec))]
         render_history_view()
-        assert mock_df.called
-        df_data = mock_df.call_args[0][0]
-        assert len(df_data) == 1
-        row = df_data[0]
-        # Must have exactly these 4 keys
-        assert set(row.keys()) == {"Deployment ID", "Request", "Date", "Status"}
-        assert row["Deployment ID"] == "dep-hist"
-        assert row["Status"] == "COMPLETED"
+
+        md_texts = " ".join([str(call) for call in mock_md.call_args_list])
+        for col_name in ("Deployment ID", "Request", "Date", "Status"):
+            assert col_name in md_texts
+        assert "dep-hist" in md_texts
+        assert "COMPLETED" in md_texts
 
         # Check Selected Record Details in markdown
-        md_texts = " ".join([str(call) for call in mock_md.call_args_list])
         assert "Selected Record Details" in md_texts
         assert "dep-hist-001" in md_texts
         assert "i-0987654321fedcba0" in md_texts
@@ -255,3 +256,67 @@ def test_page4_settings_no_additional_arn_strip_when_connected():
         assert "Active Role / Identity" not in md_texts
         assert "Connected" in md_texts
         assert "AWS Cloud Connectivity" in md_texts
+
+
+def test_page1_s3_quick_start_template_workflow():
+    """Verify S3 quick-start template populates chat, plans correctly, and requires approval."""
+    from core.models import AWSService, ApprovalStatus, InterpretedInfrastructure, PlannerReadinessStatus, S3BucketSpec, ServiceResourceItem
+    from services.infrastructure_planner import InfrastructurePlanner
+
+    s3_prompt = PRESET_EXAMPLES[3]
+    assert "s3" in s3_prompt.lower()
+    assert "ap-south-1" in s3_prompt
+    assert "encryption" in s3_prompt.lower()
+    assert "block public access" in s3_prompt.lower()
+    assert "versioning" in s3_prompt.lower()
+    assert "project=" in s3_prompt
+    assert "environment=" in s3_prompt
+    assert "owner=" in s3_prompt
+
+    # Simulated parsing of the template prompt
+    interpreted = InterpretedInfrastructure(
+        service=AWSService.S3,
+        region="ap-south-1",
+        user_request=s3_prompt,
+        service_specs=[
+            ServiceResourceItem(
+                logical_id="s3-demo",
+                service=AWSService.S3,
+                config=S3BucketSpec(
+                    bucket_name="cloudchat-demo-template-storage",
+                    region="ap-south-1",
+                    encrypted=True,
+                    block_public_access=True,
+                    versioning=True,
+                    tags={"project": "CloudChat", "environment": "demo", "owner": "cloudchat"},
+                ).model_dump(mode="json"),
+            )
+        ],
+    )
+
+    planner = InfrastructurePlanner()
+    plan_res = planner.plan(interpreted)
+    assert plan_res.readiness == PlannerReadinessStatus.READY
+    assert plan_res.normalized_spec is not None
+    assert plan_res.normalized_spec.service == AWSService.S3
+    assert plan_res.normalized_spec.region == "ap-south-1"
+    assert len(plan_res.normalized_spec.service_specs) == 1
+
+    cfg = plan_res.normalized_spec.service_specs[0].config
+    assert cfg["encrypted"] is True
+    assert cfg["block_public_access"] is True
+    assert cfg["versioning"] is True
+    assert cfg["tags"] == {"project": "CloudChat", "environment": "demo", "owner": "cloudchat"}
+
+    # Deployment record starts in DRAFT/PENDING, never automatically deployed
+    from core.models import DeploymentRecord, DeploymentStatus
+    rec = DeploymentRecord(
+        deployment_id="dep-demo-s3-test",
+        user_request=s3_prompt,
+        service="s3",
+        status=DeploymentStatus.DRAFT,
+        approval_status=ApprovalStatus.PENDING,
+        normalized_spec=plan_res.normalized_spec.model_dump(mode="json"),
+    )
+    assert rec.approval_status == ApprovalStatus.PENDING
+    assert rec.status == DeploymentStatus.DRAFT

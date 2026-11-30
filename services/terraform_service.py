@@ -118,7 +118,7 @@ class TerraformService:
         timeout: Optional[int] = None,
     ) -> TerraformPlanResult:
         """Executes the full M4 pipeline: Format -> Init -> Validate -> Security Scan -> Plan."""
-        cmd_timeout = timeout or config.terraform_timeout_seconds
+        cmd_timeout = timeout or 180
         logs: List[str] = []
 
         def log(msg: str):

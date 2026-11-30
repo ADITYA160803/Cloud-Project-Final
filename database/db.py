@@ -51,6 +51,26 @@ CREATE TABLE IF NOT EXISTS system_settings (
     value TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS resource_checkpoints (
+    deployment_id TEXT NOT NULL,
+    step_key TEXT NOT NULL,
+    step_index INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_name TEXT NOT NULL,
+    region TEXT NOT NULL,
+    configuration JSON,
+    explanation TEXT,
+    approval_status TEXT NOT NULL DEFAULT 'pending',
+    execution_status TEXT NOT NULL DEFAULT 'pending',
+    aws_resource_id TEXT,
+    error_message TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (deployment_id, step_key)
+);
 """
 
 
@@ -122,6 +142,29 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
+
+    # Ensure resource_checkpoints table exists in migrated databases
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS resource_checkpoints (
+            deployment_id TEXT NOT NULL,
+            step_key TEXT NOT NULL,
+            step_index INTEGER NOT NULL DEFAULT 0,
+            stage TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            resource_type TEXT NOT NULL,
+            resource_name TEXT NOT NULL,
+            region TEXT NOT NULL,
+            configuration JSON,
+            explanation TEXT,
+            approval_status TEXT NOT NULL DEFAULT 'pending',
+            execution_status TEXT NOT NULL DEFAULT 'pending',
+            aws_resource_id TEXT,
+            error_message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (deployment_id, step_key)
         );
     """)
 

@@ -46,3 +46,7 @@ htmlcov/
 .DS_Store
 Thumbs.db
 .agent/
+
+# Python virtual environments
+.venv/
+venv/

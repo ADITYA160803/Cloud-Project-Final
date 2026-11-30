@@ -69,29 +69,7 @@ def extract_deployment_resources(
                     elif "operational state" in pname.lower():
                         inst_state = inst_state or act_str.split()[0]
 
-    # 2. Extract from workspace terraform.tfstate strictly for this deployment_id
-    if getattr(dep, "deployment_id", None):
-        ws_state = Path("workspaces") / dep.deployment_id / "terraform.tfstate"
-        if ws_state.exists():
-            try:
-                data = json.loads(ws_state.read_text(encoding="utf-8"))
-                for r in data.get("resources", []):
-                    rtype = r.get("type")
-                    for inst in r.get("instances", []):
-                        attrs = inst.get("attributes", {})
-                        if rtype == "aws_instance":
-                            inst_id = inst_id or attrs.get("id")
-                            pub_ip = pub_ip or attrs.get("public_ip")
-                            priv_ip = priv_ip or attrs.get("private_ip")
-                            inst_type = inst_type or attrs.get("instance_type")
-                            subnet_id = subnet_id or attrs.get("subnet_id")
-                        elif rtype == "aws_security_group":
-                            sg_id = sg_id or attrs.get("id")
-                            vpc_id = vpc_id or attrs.get("vpc_id")
-            except Exception:
-                pass
-
-    # 3. Extract from record's aws_resource_ids
+    # 2. Extract from record's aws_resource_ids
     if getattr(dep, "aws_resource_ids", None):
         for rid in dep.aws_resource_ids:
             if not isinstance(rid, str):

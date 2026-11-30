@@ -1,5 +1,3 @@
-from pathlib import Path
-import time
 from typing import Optional
 import streamlit as st
 from config import config
@@ -7,9 +5,10 @@ from core.exceptions import ApprovalError, ConfigurationError, TerraformExecutio
 from core.models import ApprovalStatus, DeploymentStatus, NormalizedInfrastructureSpec, PlannerReadinessStatus, PlannerResult
 from database.repository import DeploymentRepository
 from services.aws_auth_service import aws_auth_service
+from services.boto3_deployer import spec_hash
 from services.deployment_service import DeploymentService
-from services.terraform_service import TerraformService
-from ui.theme import render_top_header
+from services.region_service import get_selected_region
+from ui.theme import render_stepper, render_top_header
 
 
 def render_deployment_progress_view():
@@ -21,7 +20,6 @@ def render_deployment_progress_view():
     plan_hash: Optional[str] = st.session_state.get("active_plan_hash")
     deployment_id: Optional[str] = st.session_state.get("active_deployment_id")
 
-    # Database Recovery Fallback if session state is missing
     if not plan_result or not plan_hash:
         record = None
         if deployment_id:
@@ -34,71 +32,46 @@ def render_deployment_progress_view():
                 st.session_state["active_deployment_id"] = deployment_id
 
         if not record:
-            st.info("No approved deployment plan queued. Please review and approve a plan in **Terraform Plan Review**.")
-            if st.button("➔ Go to Plan Review"):
-                st.session_state["current_page"] = "Terraform Plan Review"
+            st.info("No approved deployment plan queued. Review and approve a plan in **Deployment Plan Review**.")
+            if st.button("Go to Plan Review"):
+                st.session_state["current_page"] = "Deployment Plan Review"
                 st.rerun()
             return
 
-        # Record was recovered from database — inspect its state
         if record.approval_status != ApprovalStatus.APPROVED:
             st.warning(
-                f"⚠️ **Deployment Not Approved**: Deployment `{record.deployment_id}` has status "
+                f"**Deployment Not Approved**: Deployment `{record.deployment_id}` has status "
                 f"`{record.approval_status.value}`. It cannot be executed without explicit review and approval."
             )
-            if st.button("➔ Go to Plan Review", type="primary"):
+            if st.button("Go to Plan Review", type="primary"):
                 st.session_state["current_page"] = "Terraform Plan Review"
                 st.rerun()
             return
 
         if not record.plan_hash or not record.plan_hash.strip():
             st.error(
-                f"🛑 **Plan Hash Missing**: Deployment `{record.deployment_id}` was marked approved, but lacks a valid cryptographic plan hash.\n\n"
-                "A fresh Terraform plan must be generated and approved before deployment can proceed."
+                f"**Plan Hash Missing**: Deployment `{record.deployment_id}` lacks a valid cryptographic plan hash. "
+                "A fresh deployment plan must be generated and approved."
             )
-            if st.button("➔ Go to Plan Review", type="primary"):
+            if st.button("Go to Plan Review", type="primary"):
                 st.session_state["current_page"] = "Terraform Plan Review"
                 st.rerun()
             return
 
-        # Verify plan artifact exists in workspace
-        ws_plan = Path("workspaces") / record.deployment_id / "tfplan"
-        if not ws_plan.exists():
-            st.error(
-                f"🚨 **Plan Artifact Missing**: The binary plan artifact (`tfplan`) for deployment `{record.deployment_id}` "
-                "was not found on disk. Execution is blocked for safety."
-            )
-            if st.button("➔ Go to Plan Review", type="primary"):
-                st.session_state["current_page"] = "Terraform Plan Review"
-                st.rerun()
-            return
-
-        # Verify plan artifact integrity
-        try:
-            art_bytes = ws_plan.read_bytes()
-            calc_art_hash = TerraformService().calculate_plan_artifact_hash(art_bytes)
-            # Recover tf_files if present
-            ws_dir = Path("workspaces") / record.deployment_id
-            tf_files = {p.name: p.read_text(encoding="utf-8") for p in ws_dir.glob("*.tf")}
-            calc_full_hash = TerraformService().calculate_plan_hash(tf_files, art_bytes)
-            if calc_full_hash != record.plan_hash:
-                st.error(
-                    f"🚨 **Plan Integrity Mismatch**: Workspace plan files or artifact for deployment `{record.deployment_id}` "
-                    "do not match the approved cryptographic hash. Approval has been invalidated."
-                )
-                repo.update_approval(record.deployment_id, ApprovalStatus.PENDING, plan_hash=None)
-                if st.button("➔ Go to Plan Review", type="primary"):
-                    st.session_state["current_page"] = "Terraform Plan Review"
-                    st.rerun()
-                return
-        except Exception as e:
-            st.error(f"🚨 **Plan Verification Error**: Failed to verify plan integrity: {e}")
-            return
-
-        # Reconstruct plan_result from database record normalized_spec or parsed_intent
         if record.normalized_spec:
             try:
                 norm_spec = NormalizedInfrastructureSpec(**record.normalized_spec)
+                calc_full_hash = spec_hash(norm_spec)
+                if calc_full_hash != record.plan_hash:
+                    st.error(
+                        f"**Plan Integrity Mismatch**: Stored specification for deployment `{record.deployment_id}` "
+                        "does not match the approved cryptographic hash. Approval has been invalidated."
+                    )
+                    repo.update_approval(record.deployment_id, ApprovalStatus.PENDING, plan_hash=None)
+                    if st.button("Go to Plan Review", type="primary"):
+                        st.session_state["current_page"] = "Terraform Plan Review"
+                        st.rerun()
+                    return
                 plan_result = PlannerResult(
                     readiness=PlannerReadinessStatus.READY,
                     normalized_spec=norm_spec,
@@ -116,12 +89,6 @@ def render_deployment_progress_view():
                 interp = InterpretedInfrastructure.model_validate(record.parsed_intent)
                 planner_res = InfrastructurePlanner().plan(interp)
                 norm_spec = planner_res.normalized_spec
-                ws_vars = Path("workspaces") / record.deployment_id / "variables.tf"
-                if ws_vars.exists() and norm_spec.resources:
-                    import re
-                    m = re.search(r'variable\s+"ami_id"\s*\{[^}]*default\s*=\s*"([^"]+)"', ws_vars.read_text(encoding="utf-8"))
-                    if m and m.group(1).strip():
-                        norm_spec.resources[0].ami.ami_id = m.group(1).strip()
                 plan_result = PlannerResult(
                     readiness=PlannerReadinessStatus.READY,
                     normalized_spec=norm_spec,
@@ -137,36 +104,22 @@ def render_deployment_progress_view():
             st.error("No normalized infrastructure specification found in deployment record.")
             return
 
-        # If already executed in database, mark as executed and reconstruct deployment result
         if record.status in (DeploymentStatus.COMPLETED, DeploymentStatus.PARTIALLY_DEPLOYED) or record.execution_completed_at:
             st.session_state["deployment_executed"] = True
             if "active_deployment_result" not in st.session_state:
-                from services.region_service import get_selected_region
-                res_ids = record.aws_resource_ids or []
+                res_ids = list(record.aws_resource_ids or [])
                 inst_id = next((r for r in res_ids if r.startswith("i-")), "N/A")
                 sg_id = next((r for r in res_ids if r.startswith("sg-")), "N/A")
                 pub_ip = None
                 priv_ip = None
-                ws_state = Path("workspaces") / record.deployment_id / "terraform.tfstate"
-                if ws_state.exists():
-                    try:
-                        import json
-                        st_data = json.loads(ws_state.read_text(encoding="utf-8"))
-                        for r in st_data.get("resources", []):
-                            rtype = r.get("type")
-                            for inst in r.get("instances", []):
-                                attrs = inst.get("attributes", {})
-                                rid = attrs.get("id")
-                                if rid and rid not in res_ids:
-                                    res_ids.append(rid)
-                                if rtype == "aws_instance":
-                                    inst_id = rid or inst_id
-                                    pub_ip = attrs.get("public_ip")
-                                    priv_ip = attrs.get("private_ip")
-                                elif rtype == "aws_security_group":
-                                    sg_id = rid or sg_id
-                    except Exception:
-                        pass
+                verif_details = record.verification_details or {}
+                if isinstance(verif_details, dict):
+                    for r in verif_details.get("resources", []):
+                        if r.get("resource_type") == "aws_instance":
+                            raw = r.get("raw_details", {}) or {}
+                            inst_id = raw.get("InstanceId") or r.get("resource_id") or inst_id
+                            pub_ip = raw.get("PublicIp") or pub_ip
+                            priv_ip = raw.get("PrivateIp") or priv_ip
                 status_str = "SUCCEEDED" if record.status == DeploymentStatus.COMPLETED else record.status.value.upper()
                 st.session_state["active_deployment_result"] = {
                     "deployment_id": record.deployment_id,
@@ -179,137 +132,135 @@ def render_deployment_progress_view():
                     "resource_ids": res_ids,
                     "region": record.aws_region or get_selected_region(),
                     "account_id": record.aws_account_id or "082229155432",
-                    "verification": record.verification_details or {},
+                    "verification": verif_details,
                     "logs": record.execution_logs or "",
                     "partial_resource_ids": res_ids if record.status == DeploymentStatus.PARTIALLY_DEPLOYED else [],
                 }
 
-    # Secondary safety check: ensure plan_hash is non-empty and valid
     if not plan_hash or not plan_hash.strip():
         st.error(
-            "🛑 **Invalid Plan Hash**: Cannot execute deployment with an empty or missing plan hash. "
-            "Please return to **Terraform Plan Review** and generate a valid plan."
+            "**Invalid Plan Hash**: Cannot execute deployment with an empty or missing plan hash. "
+            "Return to **Deployment Plan Review** and generate a valid plan."
         )
-        if st.button("➔ Go to Plan Review"):
-            st.session_state["current_page"] = "Terraform Plan Review"
+        if st.button("Go to Plan Review"):
+            st.session_state["current_page"] = "Deployment Plan Review"
             st.rerun()
         return
 
-    # Wizard 5-step Progress Bar
-    st.markdown(
-        """
-        <div style="display: flex; justify-content: space-between; margin-bottom: 24px; padding: 12px 20px; background: rgba(30, 41, 59, 0.4); border-radius: 10px;">
-            <div style="color: #34d399; font-weight: 600;">✓ 1. Intent</div>
-            <div style="color: #34d399; font-weight: 600;">✓ 2. Cost</div>
-            <div style="color: #34d399; font-weight: 600;">✓ 3. Plan</div>
-            <div style="color: #818cf8; font-weight: 700; text-decoration: underline;">➔ 4. Deploy</div>
-            <div style="color: #94a3b8;">5. Verify</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    render_stepper([
+        ("Intent", "done"),
+        ("Design", "done"),
+        ("Plan", "done"),
+        ("Deploy", "active"),
+        ("Verify", "pending"),
+    ])
+
+    # Rehydrate in-memory AWS credentials from Streamlit session state if missing
+    if not aws_auth_service.get_active_credentials() and st.session_state.get("aws_credentials"):
+        aws_auth_service.set_active_credentials(
+            st.session_state["aws_credentials"],
+            st.session_state.get("aws_identity"),
+        )
 
     is_real = config.is_real_deployment_allowed()
     active_identity = aws_auth_service.get_active_identity()
 
-    # Safety Mode Banner
     if not is_real:
         st.info(
-            "🛡️ **Mock Mode Active**: Simulating isolated Terraform execution with complete audit persistence. "
+            "**Mock Mode Active**: Simulating isolated AWS deployment execution with complete audit persistence. "
             "No real AWS resources will be created or billed."
         )
     else:
         st.warning(
-            f"⚡ **REAL AWS DEPLOYMENT ACTIVE**: Executing genuine Terraform apply against AWS Account "
+            f"**Real AWS Deployment Active**: Executing Boto3 provisioning against AWS Account "
             f"**{active_identity.account_id if active_identity else 'Unknown'}** ({active_identity.region if active_identity else 'Unknown'}). "
-            f"Real cloud resources will be provisioned."
+            "Real cloud resources will be provisioned."
         )
 
-    st.subheader("Terraform Deployment Execution")
+    st.subheader("AWS Boto3 deployment execution")
 
-    # Execution Container
     status_placeholder = st.empty()
     log_container = st.empty()
+
+    def _render_outcome(dep_res: dict):
+        st_val = dep_res.get("status", "")
+        if dep_res.get("iam_error"):
+            iam_err = dep_res["iam_error"]
+            status_placeholder.error(
+                f"**AWS IAM Permission Required**: `{iam_err.get('missing_permission', 'AccessDenied')}`\n\n"
+                f"{iam_err.get('message')}"
+            )
+        elif st_val in ("COMPLETED (REAL)", "COMPLETED (MOCK)", "SUCCEEDED"):
+            status_placeholder.success("Deployment and independent verification completed.")
+        elif st_val == "AWAITING_RESOURCE_APPROVAL":
+            cp = dep_res.get("pending_checkpoint") or {}
+            step_key = cp.get("step_key", "")
+            status_placeholder.warning(
+                f"**Operator Approval Required — {cp.get('stage', 'Deployment')}**\n\n"
+                f"- **Operation**: `{cp.get('operation', '')}`\n"
+                f"- **Resource Type**: `{cp.get('resource_type', '')}`\n"
+                f"- **Proposed Name**: `{cp.get('resource_name', '')}`\n"
+                f"- **AWS Region**: `{cp.get('region', '')}`\n"
+                f"- **Deployment ID**: `{cp.get('deployment_id', deployment_id)}`\n"
+                f"- **Description**: {cp.get('explanation', '')}"
+            )
+            if cp.get("configuration"):
+                st.json(cp["configuration"])
+            acol1, acol2 = st.columns(2)
+            with acol1:
+                if st.button(f"Approve {cp.get('operation', 'Resource')}", key=f"approve_{step_key}", type="primary", width="stretch"):
+                    DeploymentService().approve_resource_step(deployment_id or "dep-auto", step_key)
+                    st.session_state.pop("deployment_executed", None)
+                    st.rerun()
+            with acol2:
+                if st.button(f"Reject & Stop", key=f"reject_{step_key}", width="stretch"):
+                    DeploymentService().reject_resource_step(deployment_id or "dep-auto", step_key)
+                    st.session_state.pop("deployment_executed", None)
+                    st.rerun()
+        elif st_val == "PARTIALLY_DEPLOYED":
+            partial_ids = dep_res.get("partial_resource_ids", [])
+            status_placeholder.warning(
+                f"**Partially Deployed**: Apply encountered an error, but {len(partial_ids)} resource(s) were created in AWS "
+                f"({', '.join(partial_ids)}). State is preserved; no automatic destroy was performed."
+            )
+        elif st_val == "EXECUTION_STATUS_UNKNOWN":
+            status_placeholder.info(
+                "**Execution Status Unknown**: Process timed out or ended unexpectedly. "
+                "Cloud resources will not be destroyed automatically. Inspect the verification tab."
+            )
+        else:
+            status_placeholder.error(f"Deployment failed: {dep_res.get('error', 'Execution failure')}")
+
+        if "logs" in dep_res:
+            log_container.code(dep_res["logs"], language="text")
 
     if "deployment_executed" not in st.session_state:
         with status_placeholder.container():
             st.info("Initiating deployment orchestrator and verifying cryptographic approval...")
 
         try:
-            with st.spinner("Executing Terraform Apply in workspace... Provisioning cloud resources..."):
+            with st.spinner("Executing AWS Boto3 deployment..."):
                 service = DeploymentService()
                 dep_result = service.execute_deployment(
                     deployment_id=deployment_id or "dep-auto",
                     spec=plan_result.normalized_spec,
                     approved_plan_hash=plan_hash,
+                    require_per_resource_approval=False,
                 )
             st.session_state["active_deployment_result"] = dep_result
             st.session_state["deployment_executed"] = True
-
-            status = dep_result.get("status", "")
-            if dep_result.get("iam_error"):
-                iam_err = dep_result["iam_error"]
-                status_placeholder.error(
-                    f"🔒 **AWS IAM Permission Required**: `{iam_err.get('missing_permission', 'AccessDenied')}`\n\n"
-                    f"{iam_err.get('message')}"
-                )
-            elif status in ("COMPLETED (REAL)", "COMPLETED (MOCK)", "SUCCEEDED"):
-                status_placeholder.success("🎉 Deployment and independent verification completed successfully!")
-            elif status == "PARTIALLY_DEPLOYED":
-                partial_ids = dep_result.get("partial_resource_ids", [])
-                status_placeholder.warning(
-                    f"⚠️ **PARTIALLY DEPLOYED**: Apply encountered an error, but {len(partial_ids)} resource(s) were successfully "
-                    f"created in AWS ({', '.join(partial_ids)}). State is preserved; no automatic destroy or rollback was performed."
-                )
-            elif status == "EXECUTION_STATUS_UNKNOWN":
-                status_placeholder.info(
-                    "❓ **EXECUTION STATUS UNKNOWN**: Process timed out or ended unexpectedly. "
-                    "Cloud resources will not be destroyed automatically. Please inspect AWS or verification tab."
-                )
-            else:
-                status_placeholder.error(f"❌ Deployment failed: {dep_result.get('error', 'Execution failure')}")
-
-            if "logs" in dep_result:
-                log_container.code(dep_result["logs"], language="text")
-
+            _render_outcome(dep_result)
         except (ApprovalError, ConfigurationError, TerraformExecutionError) as e:
             status_placeholder.error(f"Execution Error: {str(e)}")
             st.session_state["deployment_error"] = str(e)
             return
-
     else:
-        # Already executed, show stored logs & result
         dep_result = st.session_state.get("active_deployment_result", {})
-        status = dep_result.get("status", "")
-        if dep_result.get("iam_error"):
-            iam_err = dep_result["iam_error"]
-            status_placeholder.error(
-                f"🔒 **AWS IAM Permission Required**: `{iam_err.get('missing_permission', 'AccessDenied')}`\n\n"
-                f"{iam_err.get('message')}"
-            )
-        elif status in ("COMPLETED (REAL)", "COMPLETED (MOCK)", "SUCCEEDED"):
-            status_placeholder.success("🎉 Deployment and independent verification completed successfully!")
-        elif status == "PARTIALLY_DEPLOYED":
-            partial_ids = dep_result.get("partial_resource_ids", [])
-            status_placeholder.warning(
-                f"⚠️ **PARTIALLY DEPLOYED**: Apply encountered an error, but {len(partial_ids)} resource(s) were successfully "
-                f"created in AWS ({', '.join(partial_ids)}). State is preserved; no automatic destroy or rollback was performed."
-            )
-        elif status == "EXECUTION_STATUS_UNKNOWN":
-            status_placeholder.info(
-                "❓ **EXECUTION STATUS UNKNOWN**: Process timed out or ended unexpectedly. "
-                "Cloud resources will not be destroyed automatically. Please inspect AWS or verification tab."
-            )
-        else:
-            status_placeholder.error(f"❌ Deployment failed: {dep_result.get('error', 'Execution failure')}")
+        _render_outcome(dep_result)
 
-        if "logs" in dep_result:
-            log_container.code(dep_result["logs"], language="text")
-
-    # Action to proceed to Verification
-    st.divider()
-    bcol1, bcol2 = st.columns([1.5, 3.5])
+    st.markdown('<div style="height:1px; background:var(--glass-border); margin:20px 0 16px 0;"></div>', unsafe_allow_html=True)
+    bcol1, _ = st.columns([1.6, 3.4])
     with bcol1:
-        if st.button("View AWS Verification ➔", type="primary", width="stretch"):
+        if st.button("View AWS Verification", type="primary", width="stretch"):
             st.session_state["current_page"] = "Verification"
             st.rerun()

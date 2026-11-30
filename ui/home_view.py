@@ -14,7 +14,7 @@ def render_home_view():
             <h1 style="font-size: 2.4rem; margin-bottom: 8px;">Welcome to Cloud-Chat</h1>
             <p style="font-size: 1.15rem; max-width: 680px; margin: 0 auto 24px auto;">
                 Describe your AWS infrastructure in plain English. Cloud-Chat interprets requirements with AI,
-                generates secure Terraform configurations, and safely provisions cloud resources.
+                generates secure Boto3 deployment plans, and safely provisions cloud resources.
             </p>
         </div>
         """,
@@ -51,7 +51,7 @@ def render_home_view():
             <div class="feature-card">
                 <div style="font-size: 2.2rem; margin-bottom: 12px;">🔍</div>
                 <h3 style="margin-bottom: 8px;">2. Review</h3>
-                <p>Review the interpreted requirements, transparent cost estimate, and planned Terraform code.</p>
+                <p>Review the interpreted requirements, transparent cost estimate, and planned Boto3 deployment actions.</p>
             </div>
             """,
             unsafe_allow_html=True,

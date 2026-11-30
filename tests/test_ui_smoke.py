@@ -61,28 +61,26 @@ def test_render_deployment_progress_view_no_name_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     dep_id = "dep-mock-terminal-01"
     session = {"active_deployment_id": dep_id}
+    norm_dict = {
+        "service": "ec2",
+        "region": "ap-south-1",
+        "resources": [{"instance_type": "t3.micro", "storage": {"size_gb": 8, "volume_type": "gp3"}}],
+    }
+    from core.models import NormalizedInfrastructureSpec
+    from services.boto3_deployer import spec_hash
+    valid_hash = spec_hash(NormalizedInfrastructureSpec(**norm_dict))
     mock_rec = DeploymentRecord(
         deployment_id=dep_id,
         user_request="Deploy t3.micro",
         service="ec2",
         status=DeploymentStatus.COMPLETED,
         approval_status=ApprovalStatus.APPROVED,
-        plan_hash="plan-hash-123",
-        normalized_spec={
-            "service": "ec2",
-            "region": "ap-south-1",
-            "resources": [{"instance_type": "t3.micro", "storage": {"size_gb": 8, "volume_type": "gp3"}}],
-        },
+        plan_hash=valid_hash,
+        normalized_spec=norm_dict,
     )
-
-    ws_dir = tmp_path / "workspaces" / dep_id
-    ws_dir.mkdir(parents=True, exist_ok=True)
-    (ws_dir / "tfplan").write_bytes(b"dummy binary plan")
 
     with patch("streamlit.session_state", session), \
          patch("database.repository.DeploymentRepository.get", return_value=mock_rec), \
-         patch("services.terraform_service.TerraformService.calculate_plan_artifact_hash", return_value="hash"), \
-         patch("services.terraform_service.TerraformService.calculate_plan_hash", return_value="plan-hash-123"), \
          patch("streamlit.columns") as mock_cols, \
          patch("streamlit.markdown"), \
          patch("streamlit.button") as mock_btn, \

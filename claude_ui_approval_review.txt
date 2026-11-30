@@ -1,0 +1,901 @@
+﻿Cloud-Chat V2 - UI Approval and Deployment Review
+
+
+========================================
+FILE: ui\plan_review_view.py
+========================================
+import html
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional
+import streamlit as st
+from config import config
+from core.models import ApprovalStatus, DeploymentMode, PlannerReadinessStatus, PlannerResult, TerraformPlanResult
+from database.repository import DeploymentRepository
+from services.aws_auth_service import aws_auth_service
+from services.terraform_service import TerraformService
+from ui.theme import icon, render_stepper, render_top_header, status_dot
+
+
+def render_plan_review_view():
+    """Renders Page 6: Terraform Plan Review."""
+    render_top_header("Terraform Plan Review")
+
+    plan_result: Optional[PlannerResult] = st.session_state.get("active_plan_result")
+    tf_files: Optional[Dict[str, str]] = st.session_state.get("active_tf_files")
+    pipeline_result: Optional[TerraformPlanResult] = st.session_state.get("active_tf_plan_result")
+    deployment_id = st.session_state.get("active_deployment_id")
+
+    if not plan_result or not tf_files:
+        st.info("No active Terraform plan found. Generate configuration from **Terraform Configuration** first.")
+        if st.button("Go to Terraform Configuration"):
+            st.session_state["current_page"] = "Terraform Configuration"
+            st.rerun()
+        return
+
+    render_stepper([
+        ("Intent", "done"),
+        ("Design", "done"),
+        ("Plan", "active"),
+        ("Deploy", "pending"),
+        ("Verify", "pending"),
+    ])
+
+    tf_service = TerraformService()
+    if pipeline_result:
+        to_add = pipeline_result.to_add
+        to_change = pipeline_result.to_change
+        to_destroy = pipeline_result.to_destroy
+        actions = pipeline_result.actions
+        plan_hash = pipeline_result.plan_hash
+        security_scan = pipeline_result.security_scan
+        is_destructive = pipeline_result.is_destructive
+        summary = {
+            "to_add": to_add,
+            "to_change": to_change,
+            "to_destroy": to_destroy,
+            "actions": actions,
+        }
+    else:
+        summary = tf_service.generate_plan_summary(plan_result.normalized_spec)
+        to_add = summary["to_add"]
+        to_change = summary["to_change"]
+        to_destroy = summary["to_destroy"]
+        actions = summary["actions"]
+        plan_hash = tf_service.calculate_plan_hash(tf_files)
+        security_scan = None
+        is_destructive = False
+
+    st.session_state["active_plan_hash"] = plan_hash
+
+    res_spec = plan_result.normalized_spec.resources[0] if (plan_result and plan_result.normalized_spec and plan_result.normalized_spec.resources) else None
+    dep_mode_val = getattr(res_spec.network, "deployment_mode", DeploymentMode.PRIVATE).value if res_spec else "PRIVATE"
+    pub_ip_val = "ENABLED (Auto-assigned Public IPv4)" if (res_spec and res_spec.network.public_ip) else "DISABLED (Private)"
+    sub_val = (res_spec.network.subnet_id or "Unassigned") if res_spec else "N/A"
+
+    st.markdown(
+        '<div style="color:var(--text-secondary); font-size:14px; margin-bottom:16px;">'
+        'Review proposed infrastructure modifications, security findings, and target binding before approving deployment. '
+        'Any subsequent code change invalidates approval.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if is_destructive or to_destroy > 0:
+        st.error(
+            f"**Critical destructive action warning**: This plan contains **{to_destroy}** resource deletion action(s). "
+            "Existing cloud data or instances may be permanently destroyed upon apply."
+        )
+
+    # 1. Validation & Pipeline Health Row
+    fmt_ok = pipeline_result.format_passed if pipeline_result else False
+    init_ok = pipeline_result.init_passed if pipeline_result else False
+    val_ok = pipeline_result.validation_passed if pipeline_result else False
+    plan_ok = pipeline_result.plan_passed if pipeline_result else False
+
+    def _gate_badge(passed: bool, ok_text: str, fail_text: str) -> tuple[str, str]:
+        if passed:
+            return ok_text, "positive"
+        if pipeline_result:
+            return fail_text, "negative"
+        return "Not run", "neutral"
+
+    g1, g1_tone = _gate_badge(fmt_ok, "Clean", "Failed")
+    g2, g2_tone = _gate_badge(init_ok, "Initialized", "Failed")
+    g3, g3_tone = _gate_badge(val_ok, "Valid", "Failed")
+    g4, g4_tone = _gate_badge(plan_ok, "Generated", "Failed")
+
+    vcol1, vcol2, vcol3, vcol4 = st.columns(4)
+    for col, label, val_str, tone in [
+        (vcol1, "Syntax formatting", g1, g1_tone),
+        (vcol2, "Provider initialization", g2, g2_tone),
+        (vcol3, "Syntax validation", g3, g3_tone),
+        (vcol4, "Terraform plan", g4, g4_tone),
+    ]:
+        col.markdown(
+            f"""
+            <div class="cloud-card" style="padding:14px 16px; margin-bottom:14px;">
+                <div class="cc-kv-label">{label}</div>
+                <div style="display:flex; align-items:center; gap:8px; font-size:14px; font-weight:500; color:var(--text-primary); margin-top:4px;">
+                    {status_dot(tone)}<span>{val_str}</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    if pipeline_result and not pipeline_result.plan_passed:
+        st.error(
+            f"**Terraform Planning Failed**: {pipeline_result.error_message or 'Terraform encountered an error while generating this plan.'}\n\n"
+            "Execution logs are captured below. **Deployment approval is disabled** until a valid plan artifact is generated."
+        )
+        if pipeline_result.execution_logs:
+            with st.expander("View Terraform planning error logs", expanded=True):
+                st.code(pipeline_result.execution_logs, language="text")
+
+    # 2. Plan Modification Summary (High-opacity operational card)
+    st.subheader("1. Planned resource modifications")
+    b1, b2, b3 = st.columns(3)
+    b1.markdown(
+        f"""
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to add</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--status-positive); line-height:1.15; margin-top:4px;">+{to_add}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    b2.markdown(
+        f"""
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to modify</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--accent); line-height:1.15; margin-top:4px;">~{to_change}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    b3.markdown(
+        f"""
+        <div class="cc-glass-solid" style="padding:18px 20px; text-align:left;">
+            <div class="cc-kv-label">Resources to destroy</div>
+            <div class="cc-tabular cc-mono" style="font-size:30px; font-weight:500; color:var(--status-negative); line-height:1.15; margin-top:4px;">-{to_destroy}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    for act in actions:
+        res_name = act.get("resource") or act.get("name") or "Resource"
+        with st.expander(f"{act.get('action', '').upper()}: {res_name}", expanded=True):
+            st.write(f"- **Resource Type**: `{act.get('type', 'Unknown')}`")
+            st.write(f"- **Action**: `{act.get('action', '').upper()}`")
+            if act.get("details"):
+                st.write(f"- **Details**: {act['details']}")
+
+    # 3. Security Findings Section
+    st.subheader("2. Security & compliance findings")
+    if security_scan:
+        accepted = getattr(security_scan, "accepted_findings", []) or [f for f in security_scan.findings if f.disposition == "ACCEPTED_RISK"]
+        unresolved = getattr(security_scan, "unresolved_findings", []) or [f for f in security_scan.findings if f.disposition == "UNRESOLVED"]
+        remediated = getattr(security_scan, "remediated_findings", []) or [f for f in security_scan.findings if f.disposition == "REMEDIATED"]
+
+        mcol1, mcol2, mcol3, mcol4 = st.columns(4)
+        mcol1.metric("Passed Checks", security_scan.passed_checks)
+        mcol2.metric("Remediated Controls", len(remediated))
+        mcol3.metric("Accepted Risks", len(accepted))
+        mcol4.metric("Unresolved Findings", len(unresolved))
+
+        if accepted:
+            st.markdown("##### Accepted architecture exceptions")
+            for f in accepted:
+                with st.expander(f"[{f.severity}] {f.title} ({f.rule_id}) â€” Accepted risk", expanded=True):
+                    st.markdown(
+                        f'<span class="cc-badge cc-badge-warning">ACCEPTED RISK</span> '
+                        f'<span style="font-size:13px; color:var(--text-secondary);">Resource: <code>{html.escape(str(f.resource))}</code></span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.write(f"**Security Context**: {f.explanation}")
+                    if f.rationale:
+                        display_rationale = f.rationale
+                        if sub_val and sub_val not in ("N/A", "Unassigned"):
+                            display_rationale = re.sub(r"subnet-[a-zA-Z0-9]+", sub_val, display_rationale)
+                        st.info(f"**Architecture Justification**: {display_rationale}")
+                    else:
+                        st.info(f"**Remediation Guidance**: {f.remediation}")
+
+        if remediated:
+            with st.expander(f"Verified remediated security controls ({len(remediated)})", expanded=False):
+                for r in remediated:
+                    st.markdown(
+                        f'- <span style="color:var(--status-positive); font-weight:500;">[{html.escape(str(r.rule_id))}]</span> '
+                        f'<strong>{html.escape(str(r.title))}</strong> (<code>{html.escape(str(r.resource))}</code>): '
+                        f'{html.escape(str(r.rationale or r.explanation))}',
+                        unsafe_allow_html=True,
+                    )
+
+        if unresolved:
+            st.markdown("##### Unresolved security vulnerabilities")
+            for f in unresolved:
+                badge_cls = "cc-badge-negative" if f.severity == "HIGH" else "cc-badge-warning"
+                with st.expander(f"[{f.severity}] {f.title} ({f.rule_id}) â€” Unresolved", expanded=True):
+                    st.markdown(
+                        f'<span class="cc-badge {badge_cls}">{html.escape(str(f.severity))}</span> '
+                        f'<span style="font-size:13px; color:var(--text-secondary);">Resource: <code>{html.escape(str(f.resource))}</code></span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.write(f"**Explanation**: {f.explanation}")
+                    st.error(f"**Required Remediation**: {f.remediation}")
+        else:
+            st.success("Zero unresolved vulnerabilities: all flagged checks are remediated or contextually justified.")
+    else:
+        st.info("Security scan will execute during the validation pipeline.")
+
+    # 4. Cryptographic Plan Integrity & Target Binding Card
+    st.subheader("3. Plan integrity & AWS target binding")
+    active_identity = aws_auth_service.get_active_identity()
+    target_account = active_identity.account_id if active_identity else ("123456789012 (Mock Account)" if config.enable_mock_mode else "Unauthenticated")
+    from services.region_service import get_selected_region
+    target_region = plan_result.normalized_spec.region if (plan_result and plan_result.normalized_spec) else get_selected_region()
+    target_arn = active_identity.arn if active_identity else ("arn:aws:iam::123456789012:role/MockDeploymentRole" if config.enable_mock_mode else "None")
+
+    if not config.enable_mock_mode and active_identity and active_identity.is_valid and active_identity.region != target_region:
+        st.warning(
+            f"**Target Region Notice**: Active AWS session is authenticated in **{active_identity.region}**, "
+            f"but this infrastructure plan is configured for **{target_region}**. "
+            f"Approval will be strictly bound to **{target_region}**."
+        )
+
+    if dep_mode_val == "PUBLIC" and res_spec and res_spec.network.public_ip:
+        st.warning("**Internet Exposure Notice**: The EC2 instance will receive a public IPv4 address and will be reachable on authorized security group ingress ports.")
+    else:
+        st.info("**Internal Security Guarantee**: The EC2 instance has zero direct public internet exposure and is restricted to internal VPC routing.")
+
+    st.markdown(
+        f"""
+        <div class="cc-glass-solid">
+            <div class="cc-card-title">
+                <span class="cc-card-title-left">{icon("lock", size=16)} Cryptographic Plan Binding</span>
+                <span class="cc-badge cc-badge-accent">{html.escape(str(target_region))}</span>
+            </div>
+            <div class="cc-kv-grid">
+                <div>
+                    <div class="cc-kv-label">Plan artifact SHA-256</div>
+                    <div class="cc-kv-val"><code>{html.escape(str(plan_hash or 'None (Plan Pending/Failed)'))}</code></div>
+                </div>
+                <div>
+                    <div class="cc-kv-label">Target AWS account</div>
+                    <div class="cc-kv-val"><code>{html.escape(str(target_account))}</code></div>
+                </div>
+                <div>
+                    <div class="cc-kv-label">Architecture & subnet</div>
+                    <div class="cc-kv-val"><code>{html.escape(dep_mode_val)}</code> Â· <code>{html.escape(sub_val)}</code></div>
+                </div>
+                <div>
+                    <div class="cc-kv-label">Public IP assignment</div>
+                    <div class="cc-kv-val">{html.escape(pub_ip_val)}</div>
+                </div>
+            </div>
+            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--glass-border); font-size:12px; color:var(--text-muted);">
+                Principal ARN: <code>{html.escape(str(target_arn))}</code> â€” Approval is cryptographically bound to this exact plan artifact and target account.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Validation of Approval Gate
+    approval_blocked_reasons: List[str] = []
+
+    if not pipeline_result:
+        approval_blocked_reasons.append("Terraform validation pipeline has not been executed yet.")
+    else:
+        if not pipeline_result.plan_passed:
+            approval_blocked_reasons.append(f"Terraform plan failed: {pipeline_result.error_message or 'Non-zero exit code'}.")
+        if not plan_hash or not plan_hash.strip():
+            approval_blocked_reasons.append("Cryptographic plan hash is missing or empty.")
+        if not pipeline_result.plan_file_path or not Path(pipeline_result.plan_file_path).exists():
+            approval_blocked_reasons.append("Terraform binary plan artifact (tfplan) does not exist on disk.")
+        else:
+            try:
+                art_bytes = Path(pipeline_result.plan_file_path).read_bytes()
+                calc_art_hash = tf_service.calculate_plan_artifact_hash(art_bytes)
+                if calc_art_hash != pipeline_result.plan_artifact_hash:
+                    approval_blocked_reasons.append("Plan artifact integrity check failed (file altered or corrupted).")
+            except Exception as e:
+                approval_blocked_reasons.append(f"Unable to verify plan artifact integrity: {e}")
+
+    has_spec_resources = bool(plan_result and plan_result.normalized_spec and plan_result.normalized_spec.resources)
+    if has_spec_resources and to_add == 0 and to_change == 0 and to_destroy == 0:
+        approval_blocked_reasons.append("Infrastructure creation was requested, but Terraform plan contains 0 resource changes.")
+
+    if plan_result and plan_result.readiness in (PlannerReadinessStatus.NEEDS_USER_INPUT, PlannerReadinessStatus.VALIDATION_FAILED):
+        reasons_str = ", ".join(plan_result.missing_information or plan_result.validation_errors)
+        approval_blocked_reasons.append(f"Required infrastructure inputs remain unresolved: {reasons_str}.")
+
+    if config.is_real_deployment_allowed() and pipeline_result and pipeline_result.is_mock_plan:
+        approval_blocked_reasons.append("Mock or simulated plan cannot be approved for real AWS deployment.")
+
+    can_approve = len(approval_blocked_reasons) == 0
+
+    if not can_approve:
+        st.warning("**Approval Blocked**:\n" + "\n".join(f"- {r}" for r in approval_blocked_reasons))
+
+    # Action Gateway
+    st.markdown('<div style="height:1px; background:var(--glass-border); margin:20px 0 16px 0;"></div>', unsafe_allow_html=True)
+    bcol1, bcol2, bcol3 = st.columns([1.2, 2.2, 2.6])
+    with bcol1:
+        if st.button("Back to Code"):
+            st.session_state["current_page"] = "Terraform Configuration"
+            st.rerun()
+
+    with bcol2:
+        if st.button("Approve & Deploy", type="primary", width="stretch", disabled=not can_approve):
+            if deployment_id:
+                repo = DeploymentRepository()
+                rec = repo.get(deployment_id)
+                if not rec:
+                    st.error("Deployment record not found in database. Approval rejected.")
+                    return
+                bound_account = active_identity.account_id if active_identity else "123456789012"
+                bound_region = target_region
+                plan_summary_dict: Optional[Dict[str, Any]] = None
+                if summary:
+                    plan_summary_dict = (
+                        summary.model_dump()
+                        if hasattr(summary, "model_dump")
+                        else (summary if isinstance(summary, dict) else None)
+                    )
+                if not plan_summary_dict and plan_result and plan_result.normalized_spec:
+                    plan_summary_dict = tf_service.generate_plan_summary(plan_result.normalized_spec)
+
+                repo.update_approval(
+                    deployment_id=deployment_id,
+                    approval_status=ApprovalStatus.APPROVED,
+                    plan_hash=plan_hash,
+                    aws_account_id=bound_account,
+                    aws_region=bound_region,
+                    normalized_spec=plan_result.normalized_spec.model_dump() if (plan_result and plan_result.normalized_spec) else None,
+                    plan_summary=plan_summary_dict,
+                )
+            st.session_state["plan_approved"] = True
+            st.session_state.pop("deployment_executed", None)
+            st.session_state.pop("active_deployment_result", None)
+            st.session_state.pop("deployment_error", None)
+            st.session_state["current_page"] = "Deployment in Progress"
+            st.rerun()
+
+
+
+========================================
+FILE: ui\deployment_progress_view.py
+========================================
+from pathlib import Path
+from typing import Optional
+import streamlit as st
+from config import config
+from core.exceptions import ApprovalError, ConfigurationError, TerraformExecutionError
+from core.models import ApprovalStatus, DeploymentStatus, NormalizedInfrastructureSpec, PlannerReadinessStatus, PlannerResult
+from database.repository import DeploymentRepository
+from services.aws_auth_service import aws_auth_service
+from services.deployment_service import DeploymentService
+from services.region_service import get_selected_region
+from services.terraform_service import TerraformService
+from ui.theme import render_stepper, render_top_header
+
+
+def render_deployment_progress_view():
+    """Renders Page 7: Deployment in Progress."""
+    render_top_header("Deployment in Progress")
+
+    repo = DeploymentRepository()
+    plan_result: Optional[PlannerResult] = st.session_state.get("active_plan_result")
+    plan_hash: Optional[str] = st.session_state.get("active_plan_hash")
+    deployment_id: Optional[str] = st.session_state.get("active_deployment_id")
+
+    if not plan_result or not plan_hash:
+        record = None
+        if deployment_id:
+            record = repo.get(deployment_id)
+        if not record:
+            recents = repo.list_recent(limit=1)
+            if recents:
+                record = recents[0]
+                deployment_id = record.deployment_id
+                st.session_state["active_deployment_id"] = deployment_id
+
+        if not record:
+            st.info("No approved deployment plan queued. Review and approve a plan in **Terraform Plan Review**.")
+            if st.button("Go to Plan Review"):
+                st.session_state["current_page"] = "Terraform Plan Review"
+                st.rerun()
+            return
+
+        if record.approval_status != ApprovalStatus.APPROVED:
+            st.warning(
+                f"**Deployment Not Approved**: Deployment `{record.deployment_id}` has status "
+                f"`{record.approval_status.value}`. It cannot be executed without explicit review and approval."
+            )
+            if st.button("Go to Plan Review", type="primary"):
+                st.session_state["current_page"] = "Terraform Plan Review"
+                st.rerun()
+            return
+
+        if not record.plan_hash or not record.plan_hash.strip():
+            st.error(
+                f"**Plan Hash Missing**: Deployment `{record.deployment_id}` lacks a valid cryptographic plan hash. "
+                "A fresh Terraform plan must be generated and approved."
+            )
+            if st.button("Go to Plan Review", type="primary"):
+                st.session_state["current_page"] = "Terraform Plan Review"
+                st.rerun()
+            return
+
+        ws_plan = Path("workspaces") / record.deployment_id / "tfplan"
+        if not ws_plan.exists():
+            st.error(
+                f"**Plan Artifact Missing**: The binary plan artifact (`tfplan`) for deployment `{record.deployment_id}` "
+                "was not found on disk. Execution is blocked."
+            )
+            if st.button("Go to Plan Review", type="primary"):
+                st.session_state["current_page"] = "Terraform Plan Review"
+                st.rerun()
+            return
+
+        try:
+            art_bytes = ws_plan.read_bytes()
+            TerraformService().calculate_plan_artifact_hash(art_bytes)
+            ws_dir = Path("workspaces") / record.deployment_id
+            tf_files = {p.name: p.read_text(encoding="utf-8") for p in ws_dir.glob("*.tf")}
+            calc_full_hash = TerraformService().calculate_plan_hash(tf_files, art_bytes)
+            if calc_full_hash != record.plan_hash:
+                st.error(
+                    f"**Plan Integrity Mismatch**: Workspace files for deployment `{record.deployment_id}` "
+                    "do not match the approved cryptographic hash. Approval has been invalidated."
+                )
+                repo.update_approval(record.deployment_id, ApprovalStatus.PENDING, plan_hash=None)
+                if st.button("Go to Plan Review", type="primary"):
+                    st.session_state["current_page"] = "Terraform Plan Review"
+                    st.rerun()
+                return
+        except Exception as e:
+            st.error(f"**Plan Verification Error**: Failed to verify plan integrity: {e}")
+            return
+
+        if record.normalized_spec:
+            try:
+                norm_spec = NormalizedInfrastructureSpec(**record.normalized_spec)
+                plan_result = PlannerResult(
+                    readiness=PlannerReadinessStatus.READY,
+                    normalized_spec=norm_spec,
+                )
+                plan_hash = record.plan_hash
+                st.session_state["active_plan_result"] = plan_result
+                st.session_state["active_plan_hash"] = plan_hash
+            except Exception as e:
+                st.error(f"Failed to recover infrastructure specification: {e}")
+                return
+        elif record.parsed_intent:
+            try:
+                from core.models import InterpretedInfrastructure
+                from services.infrastructure_planner import InfrastructurePlanner
+                interp = InterpretedInfrastructure.model_validate(record.parsed_intent)
+                planner_res = InfrastructurePlanner().plan(interp)
+                norm_spec = planner_res.normalized_spec
+                ws_vars = Path("workspaces") / record.deployment_id / "variables.tf"
+                if ws_vars.exists() and norm_spec.resources:
+                    import re
+                    m = re.search(r'variable\s+"ami_id"\s*\{[^}]*default\s*=\s*"([^"]+)"', ws_vars.read_text(encoding="utf-8"))
+                    if m and m.group(1).strip():
+                        norm_spec.resources[0].ami.ami_id = m.group(1).strip()
+                plan_result = PlannerResult(
+                    readiness=PlannerReadinessStatus.READY,
+                    normalized_spec=norm_spec,
+                )
+                plan_hash = record.plan_hash
+                st.session_state["active_plan_result"] = plan_result
+                st.session_state["active_plan_hash"] = plan_hash
+                repo.update_normalized_spec(record.deployment_id, norm_spec.model_dump())
+            except Exception as e:
+                st.error(f"Failed to recover infrastructure specification from intent: {e}")
+                return
+        else:
+            st.error("No normalized infrastructure specification found in deployment record.")
+            return
+
+        if record.status in (DeploymentStatus.COMPLETED, DeploymentStatus.PARTIALLY_DEPLOYED) or record.execution_completed_at:
+            st.session_state["deployment_executed"] = True
+            if "active_deployment_result" not in st.session_state:
+                res_ids = record.aws_resource_ids or []
+                inst_id = next((r for r in res_ids if r.startswith("i-")), "N/A")
+                sg_id = next((r for r in res_ids if r.startswith("sg-")), "N/A")
+                pub_ip = None
+                priv_ip = None
+                ws_state = Path("workspaces") / record.deployment_id / "terraform.tfstate"
+                if ws_state.exists():
+                    try:
+                        import json
+                        st_data = json.loads(ws_state.read_text(encoding="utf-8"))
+                        for r in st_data.get("resources", []):
+                            rtype = r.get("type")
+                            for inst in r.get("instances", []):
+                                attrs = inst.get("attributes", {})
+                                rid = attrs.get("id")
+                                if rid and rid not in res_ids:
+                                    res_ids.append(rid)
+                                if rtype == "aws_instance":
+                                    inst_id = rid or inst_id
+                                    pub_ip = attrs.get("public_ip")
+                                    priv_ip = attrs.get("private_ip")
+                                elif rtype == "aws_security_group":
+                                    sg_id = rid or sg_id
+                    except Exception:
+                        pass
+                status_str = "SUCCEEDED" if record.status == DeploymentStatus.COMPLETED else record.status.value.upper()
+                st.session_state["active_deployment_result"] = {
+                    "deployment_id": record.deployment_id,
+                    "status": status_str,
+                    "execution_mode": record.execution_mode or "real",
+                    "instance_id": inst_id,
+                    "security_group_id": sg_id,
+                    "public_ip": pub_ip,
+                    "private_ip": priv_ip,
+                    "resource_ids": res_ids,
+                    "region": record.aws_region or get_selected_region(),
+                    "account_id": record.aws_account_id or "082229155432",
+                    "verification": record.verification_details or {},
+                    "logs": record.execution_logs or "",
+                    "partial_resource_ids": res_ids if record.status == DeploymentStatus.PARTIALLY_DEPLOYED else [],
+                }
+
+    if not plan_hash or not plan_hash.strip():
+        st.error(
+            "**Invalid Plan Hash**: Cannot execute deployment with an empty or missing plan hash. "
+            "Return to **Terraform Plan Review** and generate a valid plan."
+        )
+        if st.button("Go to Plan Review"):
+            st.session_state["current_page"] = "Terraform Plan Review"
+            st.rerun()
+        return
+
+    render_stepper([
+        ("Intent", "done"),
+        ("Design", "done"),
+        ("Plan", "done"),
+        ("Deploy", "active"),
+        ("Verify", "pending"),
+    ])
+
+    is_real = config.is_real_deployment_allowed()
+    active_identity = aws_auth_service.get_active_identity()
+
+    if not is_real:
+        st.info(
+            "**Mock Mode Active**: Simulating isolated Terraform execution with complete audit persistence. "
+            "No real AWS resources will be created or billed."
+        )
+    else:
+        st.warning(
+            f"**Real AWS Deployment Active**: Executing Terraform apply against AWS Account "
+            f"**{active_identity.account_id if active_identity else 'Unknown'}** ({active_identity.region if active_identity else 'Unknown'}). "
+            "Real cloud resources will be provisioned."
+        )
+
+    st.subheader("Terraform deployment execution")
+
+    status_placeholder = st.empty()
+    log_container = st.empty()
+
+    def _render_outcome(dep_res: dict):
+        st_val = dep_res.get("status", "")
+        if dep_res.get("iam_error"):
+            iam_err = dep_res["iam_error"]
+            status_placeholder.error(
+                f"**AWS IAM Permission Required**: `{iam_err.get('missing_permission', 'AccessDenied')}`\n\n"
+                f"{iam_err.get('message')}"
+            )
+        elif st_val in ("COMPLETED (REAL)", "COMPLETED (MOCK)", "SUCCEEDED"):
+            status_placeholder.success("Deployment and independent verification completed.")
+        elif st_val == "PARTIALLY_DEPLOYED":
+            partial_ids = dep_res.get("partial_resource_ids", [])
+            status_placeholder.warning(
+                f"**Partially Deployed**: Apply encountered an error, but {len(partial_ids)} resource(s) were created in AWS "
+                f"({', '.join(partial_ids)}). State is preserved; no automatic destroy was performed."
+            )
+        elif st_val == "EXECUTION_STATUS_UNKNOWN":
+            status_placeholder.info(
+                "**Execution Status Unknown**: Process timed out or ended unexpectedly. "
+                "Cloud resources will not be destroyed automatically. Inspect the verification tab."
+            )
+        else:
+            status_placeholder.error(f"Deployment failed: {dep_res.get('error', 'Execution failure')}")
+
+        if "logs" in dep_res:
+            log_container.code(dep_res["logs"], language="text")
+
+    if "deployment_executed" not in st.session_state:
+        with status_placeholder.container():
+            st.info("Initiating deployment orchestrator and verifying cryptographic approval...")
+
+        try:
+            with st.spinner("Executing Terraform apply in workspace..."):
+                service = DeploymentService()
+                dep_result = service.execute_deployment(
+                    deployment_id=deployment_id or "dep-auto",
+                    spec=plan_result.normalized_spec,
+                    approved_plan_hash=plan_hash,
+                )
+            st.session_state["active_deployment_result"] = dep_result
+            st.session_state["deployment_executed"] = True
+            _render_outcome(dep_result)
+        except (ApprovalError, ConfigurationError, TerraformExecutionError) as e:
+            status_placeholder.error(f"Execution Error: {str(e)}")
+            st.session_state["deployment_error"] = str(e)
+            return
+    else:
+        dep_result = st.session_state.get("active_deployment_result", {})
+        _render_outcome(dep_result)
+
+    st.markdown('<div style="height:1px; background:var(--glass-border); margin:20px 0 16px 0;"></div>', unsafe_allow_html=True)
+    bcol1, _ = st.columns([1.6, 3.4])
+    with bcol1:
+        if st.button("View AWS Verification", type="primary", width="stretch"):
+            st.session_state["current_page"] = "Verification"
+            st.rerun()
+
+
+
+========================================
+FILE: ui\chat_view.py
+========================================
+import html
+from typing import Optional
+import uuid
+import streamlit as st
+from core.exceptions import AIParserError, ConfigurationError, ValidationError
+from core.models import DeploymentRecord, DeploymentStatus, InterpretedInfrastructure
+from database.repository import DeploymentRepository
+from services.ai_parser import AIInfrastructureParser
+from ui.theme import icon, render_stepper, render_top_header, status_dot
+
+PRESET_EXAMPLES = [
+    "Create a private EC2 instance in Mumbai with t3.micro, 8 GB encrypted gp3 storage, using my existing VPC and subnet.",
+    "Launch a public EC2 instance in Mumbai with t3.micro, 8 GB gp3 storage, public IP enabled, using my existing VPC and public subnet.",
+    "Deploy a production EC2 instance with t3.micro, 8 GB encrypted gp3 storage, monitoring enabled, and tag Environment=Production.",
+]
+
+
+def _format_chat_content(content: str) -> str:
+    """Converts markdown formatting (e.g. **bold**, `code`, newlines) to clean HTML."""
+    if not content:
+        return ""
+    try:
+        import markdown
+        html_out = markdown.markdown(content.strip())
+        if html_out.startswith("<p>") and html_out.endswith("</p>") and html_out.count("<p>") == 1:
+            html_out = html_out[3:-4]
+        return html_out
+    except Exception:
+        import re
+        formatted = re.sub(r'\*\*(.*?)\*\*', r'<strong>\1</strong>', content)
+        formatted = re.sub(r'`(.*?)`', r'<code>\1</code>', formatted)
+        formatted = formatted.replace('\n\n', '<br/><br/>').replace('\n', '<br/>')
+        return formatted
+
+
+def _get_or_init_chat_messages(repo: Optional[DeploymentRepository] = None):
+    """Loads chat messages from SQLite or seeds the initial workspace prompt."""
+    if repo is None:
+        repo = DeploymentRepository()
+    db_msgs = repo.list_chat_messages(limit=100)
+    if not db_msgs:
+        welcome_id = "msg-welcome-default"
+        welcome_content = (
+            "Describe the AWS infrastructure you want to provision, or choose a quick-start template "
+            "below to generate a reviewable Terraform plan."
+        )
+        repo.add_chat_message(welcome_id, "assistant", welcome_content)
+        return [{"message_id": welcome_id, "role": "assistant", "content": welcome_content}]
+
+    seen_ids = set()
+    deduped = []
+    for msg in db_msgs:
+        mid = msg.get("message_id")
+        if mid and mid in seen_ids:
+            continue
+        if mid:
+            seen_ids.add(mid)
+        deduped.append(msg)
+    return deduped
+
+
+def process_chat_submission(
+    user_input: str,
+    submission_id: str,
+    session_state: dict,
+    repo: DeploymentRepository,
+    parser: Optional[AIInfrastructureParser] = None,
+) -> bool:
+    """Processes a user chat submission idempotently using a unique submission_id."""
+    clean_input = user_input.strip()
+    if not clean_input:
+        return False
+
+    processed_ids = session_state.setdefault("processed_submission_ids", set())
+    if submission_id in processed_ids:
+        return False
+
+    processed_ids.add(submission_id)
+    session_state["last_processed_submission_id"] = submission_id
+    session_state["user_chat_input"] = ""
+
+    messages = session_state.setdefault("chat_messages", [])
+
+    user_msg_id = f"user-{submission_id}"
+    repo.add_chat_message(user_msg_id, "user", clean_input)
+    messages.append({
+        "message_id": user_msg_id,
+        "role": "user",
+        "content": clean_input,
+    })
+
+    if parser is None:
+        parser = AIInfrastructureParser()
+
+    interpreted: InterpretedInfrastructure = parser.parse(clean_input)
+    session_state["active_interpreted_infra"] = interpreted
+
+    dep_id = str(uuid.uuid4())
+    record = DeploymentRecord(
+        deployment_id=dep_id,
+        user_request=clean_input,
+        service=interpreted.service.value,
+        status=DeploymentStatus.DRAFT,
+        parsed_intent=interpreted.model_dump(),
+        aws_region=interpreted.region,
+    )
+    repo.create(record)
+    session_state["active_deployment_id"] = dep_id
+
+    res = interpreted.resources[0] if interpreted.resources else None
+    inst_type = res.instance_type if res else "t3.micro"
+    response_text = (
+        f"Interpreted target service **{interpreted.service.value.upper()}** "
+        f"in **{interpreted.region}** with **{inst_type}**. "
+        "Proceeding to structured infrastructure intent review."
+    )
+
+    ai_msg_id = f"ai-{submission_id}"
+    repo.add_chat_message(ai_msg_id, "assistant", response_text, deployment_id=dep_id)
+    messages.append({
+        "message_id": ai_msg_id,
+        "role": "assistant",
+        "content": response_text,
+    })
+
+    return True
+
+
+def render_chat_view():
+    """Renders Page 1: New Deployment."""
+    render_top_header("New Deployment")
+
+    st.markdown(
+        '<div style="color:var(--text-secondary); font-size:14px; margin-bottom:18px;">'
+        'Describe your AWS infrastructure in plain English. Cloud-Chat translates your request into a '
+        'structured specification, estimates cost, and builds a cryptographically verified Terraform plan.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    # Five-stage workflow indicator: Intent -> Design -> Plan -> Deploy -> Verify
+    render_stepper([
+        ("Intent", "active"),
+        ("Design", "pending"),
+        ("Plan", "pending"),
+        ("Deploy", "pending"),
+        ("Verify", "pending"),
+    ])
+
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = _get_or_init_chat_messages()
+
+    # Prominent Infrastructure Specification Composer
+    st.markdown(
+        f'<div class="cc-card-title" style="margin-bottom:10px;">'
+        f'<span class="cc-card-title-left">{icon("terminal", size=16)} Infrastructure Specification</span>'
+        f'<span class="cc-badge cc-badge-accent">Natural Language</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    preset_val = st.session_state.get("user_chat_input", "")
+    with st.form("chat_form", clear_on_submit=True):
+        user_input = st.text_area(
+            "Describe the target AWS workload",
+            value=preset_val,
+            placeholder="e.g. Create a private EC2 instance in Mumbai with t3.micro, 8 GB encrypted gp3 storage, using my existing VPC and subnet.",
+            height=130,
+        )
+        fcol1, fcol2 = st.columns([3.5, 1.5])
+        with fcol1:
+            st.caption("Include instance type, storage size, target region, and private or public networking.")
+        with fcol2:
+            submitted = st.form_submit_button("Send Request", type="primary", width="stretch")
+
+    if submitted:
+        clean_input = user_input.strip()
+        if not clean_input:
+            st.warning("Enter an infrastructure request before sending.")
+            return
+
+        if "pending_submission_id" not in st.session_state:
+            st.session_state["pending_submission_id"] = str(uuid.uuid4())
+
+        submission_id = st.session_state["pending_submission_id"]
+
+        with st.spinner("Analyzing infrastructure intent..."):
+            try:
+                repo = DeploymentRepository()
+                success = process_chat_submission(clean_input, submission_id, st.session_state, repo)
+                if success:
+                    st.session_state.pop("pending_submission_id", None)
+                    st.session_state["current_page"] = "Infrastructure Intent"
+                    st.rerun()
+            except ConfigurationError as e:
+                st.error(f"Configuration Error: {e}")
+            except ValidationError as e:
+                st.error(f"Validation Error: {e}")
+            except AIParserError as e:
+                st.error(f"AI Interpretation Error: {e}")
+            except Exception as e:
+                st.error(f"Unexpected Error: {e}")
+
+    # Three visually distinct, single clickable quick-start template cards below composer
+    st.markdown(
+        '<div id="cc-templates-anchor" style="font-size:13px; font-weight:600; color:var(--text-primary); margin:20px 0 10px 2px;">'
+        'Quick-start templates'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    templates = [
+        ("Private EC2", "t3.micro Â· 8 GB encrypted gp3 Â· Private VPC subnet", "ex_1", 0),
+        ("Public EC2", "t3.micro Â· 8 GB gp3 Â· Public IP & public subnet", "ex_2", 1),
+        ("Production EC2", "t3.micro Â· Encrypted gp3 Â· Monitoring & Prod tags", "ex_3", 2),
+    ]
+    tcols = st.columns(3)
+    for col, (title, desc, btn_key, idx) in zip(tcols, templates):
+        with col:
+            if st.button(f"**{title}**\n\n{desc}", key=btn_key, width="stretch"):
+                st.session_state["user_chat_input"] = PRESET_EXAMPLES[idx]
+                st.rerun()
+
+    # Recent Conversation
+    all_msgs = st.session_state.get("chat_messages", [])
+    recent_msgs = all_msgs[-3:] if len(all_msgs) > 3 else all_msgs
+    if recent_msgs:
+        st.markdown(
+            '<div style="height:1px; background:var(--glass-border); margin:24px 0 16px 0;"></div>'
+            '<div style="font-size:13px; font-weight:600; color:var(--text-primary); margin-bottom:10px;">'
+            'Recent conversation'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+        for msg in recent_msgs:
+            formatted_body = _format_chat_content(msg["content"])
+            if msg["role"] == "user":
+                st.markdown(
+                    f'<div class="chat-user">'
+                    f'<div class="cc-chat-meta">{status_dot("accent")}<span>You</span></div>'
+                    f'<div style="font-size:14px; line-height:1.55;">{formatted_body}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f'<div class="chat-ai">'
+                    f'<div class="cc-chat-meta">{icon("terminal", size=13, color="var(--accent-secondary)")}<span>Cloud-Chat</span></div>'
+                    f'<div style="font-size:14px; line-height:1.55;">{formatted_body}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+

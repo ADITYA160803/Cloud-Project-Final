@@ -328,3 +328,100 @@ def test_arbitrary_tags_not_added_unless_requested():
         res = parser.parse(prompt)
         assert res.resources[0].tags == {}
 
+
+
+def test_vpc_only_with_public_and_private_subnets_skips_ec2_clarification_and_preserves_names():
+    """VPC-only spec with both public and private subnets must not trigger EC2 placement clarification."""
+    from services.ai_parser import SYSTEM_PROMPT
+    from services.infrastructure_planner import InfrastructurePlanner
+    from core.models import PlannerReadinessStatus
+
+    assert "NEVER replace user-supplied names" in SYSTEM_PROMPT
+    assert "cc-stage1-vpc" in SYSTEM_PROMPT
+
+    prompt = (
+        "Create a VPC named cc-stage1-vpc in ap-south-1 with CIDR 10.90.0.0/16, "
+        "one private subnet cc-stage1-private-a (10.90.1.0/24, ap-south-1a), "
+        "one public subnet cc-stage1-public-b (10.90.2.0/24, ap-south-1b), and an IGW. "
+        "Do not create any EC2 instance."
+    )
+    mock_llm_output = {
+        "service": "vpc",
+        "region": "ap-south-1",
+        "resources": [],
+        "service_specs": [
+            {
+                "logical_id": "cc_stage1_vpc",
+                "service": "vpc",
+                "depends_on": [],
+                "config": {
+                    "name": "cc-stage1-vpc",
+                    "cidr_block": "10.90.0.0/16",
+                    "enable_dns_support": True,
+                    "enable_dns_hostnames": True,
+                    "create_igw": True,
+                    "subnets": [
+                        {
+                            "name": "cc-stage1-private-a",
+                            "cidr_block": "10.90.1.0/24",
+                            "availability_zone": "ap-south-1a",
+                            "is_public": False,
+                        },
+                        {
+                            "name": "cc-stage1-public-b",
+                            "cidr_block": "10.90.2.0/24",
+                            "availability_zone": "ap-south-1b",
+                            "is_public": True,
+                        },
+                    ],
+                },
+            }
+        ],
+        "assumptions": [],
+        "missing_information": [],
+        "requires_clarification": False,
+        "clarification_question": None,
+    }
+
+    parser = AIInfrastructureParser(provider="groq")
+    with patch.object(parser, "_call_groq", return_value=json.dumps(mock_llm_output)):
+        res = parser.parse(prompt)
+
+    assert res.requires_clarification is False
+    assert res.clarification_question is None
+    assert "Networking deployment mode selection required (PUBLIC or PRIVATE)" not in res.missing_information
+    assert res.resources == []
+    vpc_cfg = res.service_specs[0].config
+    assert vpc_cfg["name"] == "cc-stage1-vpc"
+    assert [s["name"] for s in vpc_cfg["subnets"]] == ["cc-stage1-private-a", "cc-stage1-public-b"]
+
+    plan = InfrastructurePlanner().plan(res)
+    assert plan.readiness == PlannerReadinessStatus.READY
+
+
+def test_ec2_ambiguous_public_and_private_still_triggers_clarification_and_strips_arbitrary_tags():
+    """EC2 requests mentioning both public and private networking must still ask for clarification."""
+    prompt = "Deploy an EC2 t3.micro instance in ap-south-1 with public and private networking"
+    mock_llm_output = {
+        "service": "ec2",
+        "region": "ap-south-1",
+        "resources": [
+            {
+                "name": "app-server",
+                "instance_type": "t3.micro",
+                "network": {"public_ip": False},
+                "tags": {"Environment": "Production"},
+            }
+        ],
+        "service_specs": [],
+        "requires_clarification": False,
+        "clarification_question": None,
+    }
+
+    parser = AIInfrastructureParser(provider="groq")
+    with patch.object(parser, "_call_groq", return_value=json.dumps(mock_llm_output)):
+        res = parser.parse(prompt)
+
+    assert res.requires_clarification is True
+    assert "EC2 instance" in (res.clarification_question or "")
+    assert res.resources[0].tags == {}

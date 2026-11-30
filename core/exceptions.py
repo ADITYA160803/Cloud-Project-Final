@@ -58,6 +58,22 @@ class ApprovalError(CloudChatException):
     pass
 
 
+class ResourceApprovalPendingError(ApprovalError):
+    """Raised to pause execution when an individual AWS resource creation awaits operator approval."""
+
+    def __init__(self, checkpoint: dict, message: str = ""):
+        self.checkpoint = checkpoint
+        super().__init__(message or f"Awaiting explicit operator approval for {checkpoint.get('operation')} ({checkpoint.get('resource_name')}).")
+
+
+class ResourceApprovalRejectedError(ApprovalError):
+    """Raised when the operator explicitly rejects an individual AWS resource creation step."""
+
+    def __init__(self, checkpoint: dict, message: str = ""):
+        self.checkpoint = checkpoint
+        super().__init__(message or f"Operator rejected {checkpoint.get('operation')} ({checkpoint.get('resource_name')}).")
+
+
 class AWSVerificationError(CloudChatException):
     """Raised when independent AWS verification fails."""
     pass
